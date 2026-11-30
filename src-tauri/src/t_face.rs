@@ -1338,7 +1338,12 @@ pub fn run_face_indexing(
             // embedding model. Fall back to the stored thumbnail (e.g. cloud-only files).
             let original_local = !crate::t_utils::is_cloud_only_path(&file_path)
                 && crate::t_utils::content_readable(&file_path);
-            let decoded = if original_local {
+            // Apple Photos items have no file on disk; PhotoKit renders them upright.
+            let photos_item = crate::t_photos_source::is_photos_path(&file_path);
+            let decoded = if photos_item {
+                crate::t_photos_source::lookup(&file_path)
+                    .and_then(|source| crate::t_photos_source::preview_bytes(&source, t_common::FACE_DECODE_SIZE).ok().flatten())
+            } else if original_local {
                 crate::t_image::decode_upright_for_faces(&file_path, t_common::FACE_DECODE_SIZE)
             } else {
                 None

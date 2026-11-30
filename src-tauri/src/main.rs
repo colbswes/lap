@@ -20,6 +20,7 @@ mod t_ai_png;
 mod t_apple_photos;
 mod t_photos_source;
 mod t_phone_import;
+mod t_auto_scan;
 mod t_batch_rename;
 mod t_cluster;
 mod t_cmds;
@@ -216,6 +217,7 @@ async fn main() {
             t_menu::handle_menu_event(app, event);
         })
         .invoke_handler(tauri::generate_handler![
+            t_auto_scan::auto_analyze,
             t_phone_import::get_phone_import_info,
             t_phone_import::set_phone_import_enabled,
             t_phone_import::regenerate_phone_import_token,

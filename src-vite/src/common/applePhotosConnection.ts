@@ -2,6 +2,7 @@ import { reactive } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { emit as tauriEmit } from '@tauri-apps/api/event';
 import { getAllAlbums } from '@/common/api';
+import { requestAutoAnalyze } from '@/common/autoAnalyze';
 
 /// The Apple Photos connection of the current library. PhotoKit only exposes
 /// the System Photo Library, so a library has at most one connected album.
@@ -56,6 +57,7 @@ export async function syncApplePhotos(minIntervalMs = 0, force = false) {
     if (report && report.added + report.removed > 0) {
       await tauriEmit('albums-refreshed', { albums: await getAllAlbums(), refreshFolders: true });
     }
+    if (report?.added > 0) requestAutoAnalyze();
     return report;
   } catch (error) {
     console.error('Apple Photos sync failed:', error);

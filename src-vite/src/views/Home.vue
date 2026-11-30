@@ -223,6 +223,7 @@ import ContextMenu from '@/components/ContextMenu.vue';
 import CollectionTray from '@/components/CollectionTray.vue';
 import { applePhotosConnection, connectApplePhotos, refreshApplePhotosConnection, syncApplePhotos } from '@/common/applePhotosConnection';
 import { useToast } from '@/common/toast';
+import { requestAutoAnalyze } from '@/common/autoAnalyze';
 const SharedAlbumDialog = defineAsyncComponent(() => import('@/components/SharedAlbumDialog.vue'));
 const ManageLibraries = defineAsyncComponent(() => import('@/components/ManageLibraries.vue'));
 import { isTextEditable } from '@/common/textSelectAll';
@@ -395,6 +396,7 @@ let unlistenAlbumsRefreshed: (() => void) | null = null;
 let unlistenAddAlbumRequested: (() => void) | null = null;
 let unlistenEditAlbumRequested: (() => void) | null = null;
 let unlistenConnectApplePhotos: (() => void) | null = null;
+let unlistenAutoAnalyze: Array<() => void> = [];
 let unlistenOpenSharedAlbum: (() => void) | null = null;
 let unlistenCreateSmartAlbumDraft: (() => void) | null = null;
 // Native Edit menu "Select All" routes to the photo selection via the backend event.
@@ -570,6 +572,12 @@ onMounted(async () => {
   unlistenConnectApplePhotos = await listen('connect-apple-photos-requested', () => {
     void requestConnectApplePhotos();
   });
+  // New items from folder syncs or album indexing get every analysis automatically;
+  // Apple Photos additions request it from syncApplePhotos. Startup catches up on backlog.
+  for (const eventName of ['library-folder-sync-finished', 'index_finished']) {
+    unlistenAutoAnalyze.push(await listen(eventName, () => requestAutoAnalyze()));
+  }
+  requestAutoAnalyze();
   if (isMac) {
     void refreshApplePhotosConnection().then(id => { if (id) void syncApplePhotos(); });
     window.addEventListener('focus', syncApplePhotosOnFocus);
@@ -634,6 +642,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('focus', syncApplePhotosOnFocus);
   if (applePhotosSyncTimer) clearInterval(applePhotosSyncTimer);
   unlistenConnectApplePhotos?.();
+  unlistenAutoAnalyze.forEach(unlisten => unlisten());
+  unlistenAutoAnalyze = [];
   unlistenConnectApplePhotos = null;
   unlistenOpenSharedAlbum?.();
   unlistenOpenSharedAlbum = null;

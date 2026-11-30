@@ -7890,6 +7890,13 @@ impl AFile {
         let mut engine = state.0.lock().unwrap();
 
         let encode_original = |engine: &mut t_ai::AiEngine| {
+            if crate::t_photos_source::is_photos_path(&file_path) {
+                let bytes = crate::t_photos_source::lookup(&file_path)
+                    .ok_or("Item not found in Apple Photos")?;
+                let bytes = crate::t_photos_source::preview_bytes(&bytes, 1024)?
+                    .ok_or("Apple Photos could not load this item.")?;
+                return engine.encode_image_from_bytes(&bytes);
+            }
             if !t_utils::content_readable(&file_path) {
                 return Err("Skipped: the original is not local".to_string());
             }

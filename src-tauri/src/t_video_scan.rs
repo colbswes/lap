@@ -62,12 +62,17 @@ const LOGIT_SCALE: f32 = 100.0;
 const STANDALONE_VIDEO: &str = "a.file_type = 2
     AND NOT EXISTS (SELECT 1 FROM afiles s WHERE s.live_photo_video_id = a.id)";
 
+#[derive(Clone)]
 struct VideoFile {
     id: i64,
     path: String,
     duration: Option<i64>,
     width: Option<i64>,
     height: Option<i64>,
+}
+
+pub(crate) fn pending_ids() -> Result<Vec<i64>, String> {
+    Ok(videos_to_scan(&*t_sqlite::open_conn()?)?.into_iter().map(|video| video.id).collect())
 }
 
 fn videos_to_scan(conn: &Connection) -> Result<Vec<VideoFile>, String> {
@@ -430,6 +435,21 @@ async fn run(app: &AppHandle, state: &VideoScanState) -> Result<(), String> {
             engine.encode_image_from_bytes(jpeg)
         };
         let detect = |jpeg: &[u8]| face_state.0.lock().unwrap().process_image_from_bytes(jpeg);
+        // Apple Photos videos are read in place from the Photos library via PhotoKit.
+        let resolved;
+        let video = if crate::t_photos_source::is_photos_path(&video.path) {
+            let path = crate::t_photos_source::lookup(&video.path)
+                .and_then(|source| crate::t_photos_source::media_path(&source).ok().flatten());
+            let Some(path) = path else {
+                // Unreadable right now (e.g. still downloading); leave it unscanned for next time.
+                state.progress.lock().unwrap().current += 1;
+                continue;
+            };
+            resolved = VideoFile { path: path.to_string_lossy().into_owned(), ..video.clone() };
+            &resolved
+        } else {
+            video
+        };
         let Some(analysis) = analyze_video(video, &prompts, &refs, &state.cancel, embed, detect).await else {
             break; // cancelled: a half-sampled video is rescanned next time
         };
