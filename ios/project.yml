@@ -1,0 +1,80 @@
+name: Lap
+options:
+  bundleIdPrefix: com.colbymcbride
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    DEVELOPMENT_TEAM: F4G72BL72Z
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  Lap:
+    type: application
+    platform: iOS
+    sources: [Lap]
+    dependencies:
+      - target: LapShare
+    entitlements:
+      path: Lap/Lap.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.colbymcbride.lap]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.colbymcbride.lap.ios
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Lap
+        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: Lap shows your photos so you can pick which ones to send to your Mac.
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Lap sends photos to Lap on your Mac over your local network.
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+    info:
+      path: Lap/Info.plist
+      properties:
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        CFBundleURLTypes:
+          - CFBundleURLName: com.colbymcbride.lap.ios.pair
+            CFBundleURLSchemes: [lap]
+  LapShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - LapShare
+      - Lap/Upload.swift
+      - Lap/Connection.swift
+      - Lap/Shared.swift
+      - path: Lap/Assets.xcassets
+        buildPhase: resources
+    entitlements:
+      path: LapShare/LapShare.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.colbymcbride.lap]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.colbymcbride.lap.ios.share
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Lap
+        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: Lap finds the photos you share so it can send the originals and remove them after.
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Lap sends photos to Lap on your Mac over your local network.
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+    info:
+      path: LapShare/Info.plist
+      properties:
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsImageWithMaxCount: 200
+              NSExtensionActivationSupportsMovieWithMaxCount: 200
