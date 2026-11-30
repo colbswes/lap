@@ -301,7 +301,11 @@ async fn receive(stream: &mut TcpStream, mut pending: Vec<u8>, request: &Request
 
         let hash = hasher.finalize().to_hex().to_string();
         let name = file_stem(request.filename.as_deref()).unwrap_or_else(|| hash[..12].to_string());
-        let base = dir.join(format!("{}-{name}", &hash[..8]));
+        // Photos keeps the file name as the asset's original filename, so each upload
+        // gets its own folder and the file keeps exactly the phone's name.
+        let item_dir = dir.join(uuid::Uuid::new_v4().simple().to_string());
+        tokio::fs::create_dir(&item_dir).await.map_err(internal)?;
+        let base = item_dir.join(&name);
         let photo_length = match request.photo_length {
             Some(split) if split == 0 || split >= length => {
                 return Err(("400 Bad Request", "bad X-Lap-Photo-Length".to_string()));
@@ -323,7 +327,7 @@ async fn receive(stream: &mut TcpStream, mut pending: Vec<u8>, request: &Request
         let ext = sniff_extension(&head)
             .or_else(|| extension_of(request.filename.as_deref()))
             .ok_or(("415 Unsupported Media Type", "not a photo or video".to_string()))?;
-        let named = base.with_extension(ext);
+        let named = base.with_extension(original_case(ext, request.filename.as_deref()));
         tokio::fs::rename(&partial, &named).await.map_err(internal)?;
 
         let _lock = IMPORT_LOCK.lock().await;
@@ -360,7 +364,23 @@ async fn receive(stream: &mut TcpStream, mut pending: Vec<u8>, request: &Request
     }
     .await;
     let _ = tokio::fs::remove_file(&partial).await;
+    if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
+        // Item folders are emptied by cleanup above; drop any that are left empty.
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if entry.file_type().await.is_ok_and(|t| t.is_dir()) {
+                let _ = tokio::fs::remove_dir(entry.path()).await;
+            }
+        }
+    }
     result
+}
+
+/// The phone's own spelling of the extension (e.g. `HEIC`) when it names the same type.
+fn original_case<'a>(ext: &'a str, filename: Option<&'a str>) -> &'a str {
+    filename
+        .and_then(|name| Path::new(name).extension()?.to_str())
+        .filter(|given| given.eq_ignore_ascii_case(ext) || (ext == "jpg" && given.eq_ignore_ascii_case("jpeg")))
+        .unwrap_or(ext)
 }
 
 /// Moves bytes after `split` into `tail` and returns the tail's sniffed extension.
@@ -513,5 +533,9 @@ mod tests {
         assert_eq!(extension_of(Some("x.exe")), None);
         assert_eq!(file_stem(Some("../../IMG_0001.HEIC")).as_deref(), Some("IMG_0001"));
         assert_eq!(file_stem(Some("///")), None);
+        assert_eq!(original_case("heic", Some("IMG_0001.HEIC")), "HEIC");
+        assert_eq!(original_case("jpg", Some("IMG_0001.JPEG")), "JPEG");
+        assert_eq!(original_case("heic", Some("IMG_0001.JPG")), "heic");
+        assert_eq!(original_case("mov", None), "mov");
     }
 }
