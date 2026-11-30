@@ -19,6 +19,7 @@ mod t_artists;
 mod t_ai_png;
 mod t_apple_photos;
 mod t_photos_source;
+mod t_phone_import;
 mod t_batch_rename;
 mod t_cluster;
 mod t_cmds;
@@ -162,6 +163,7 @@ async fn main() {
             if let Err(error) = t_http::init_original_media_server(_app.handle()) {
                 eprintln!("Failed to initialize original media server: {error}");
             }
+            t_phone_import::init();
 
             t_startup::mark(&_app.handle(), "setup-ready");
 
@@ -214,6 +216,9 @@ async fn main() {
             t_menu::handle_menu_event(app, event);
         })
         .invoke_handler(tauri::generate_handler![
+            t_phone_import::get_phone_import_info,
+            t_phone_import::set_phone_import_enabled,
+            t_phone_import::regenerate_phone_import_token,
             t_startup::record_startup_stage,
             t_startup::finish_startup,
             t_startup::get_ai_initialization_status,

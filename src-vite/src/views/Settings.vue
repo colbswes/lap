@@ -346,6 +346,9 @@
         <!-- Metadata Tab -->
         <SettingsMetadata v-else-if="config.settings.tabIndex === SETTINGS_TAB.METADATA" />
 
+        <!-- iPhone Tab -->
+        <SettingsPhoneImport v-else-if="config.settings.tabIndex === SETTINGS_TAB.PHONE_IMPORT" />
+
         <!-- Search Tab -->
         <div v-else-if="config.settings.tabIndex === SETTINGS_TAB.IMAGE_SEARCH" class="flex flex-col overflow-hidden space-y-2">
 
@@ -874,6 +877,7 @@ import { IconClose, IconRestore } from '@/common/icons';
 import TitleBar from '@/components/TitleBar.vue';
 import SettingsAbout from '@/components/SettingsAbout.vue';
 import SettingsMetadata from '@/components/SettingsMetadata.vue';
+import SettingsPhoneImport from '@/components/SettingsPhoneImport.vue';
 import MessageBox from '@/components/MessageBox.vue';
 import StatusBarFieldsDialog from '@/components/StatusBarFieldsDialog.vue';
 import ModalDialog from '@/components/ModalDialog.vue';
@@ -893,6 +897,7 @@ const settingsTabs = [
   { id: SETTINGS_TAB.RAW, label: 'settings.raw.title' },
   { id: SETTINGS_TAB.METADATA, label: 'settings.metadata.title' },
   { id: SETTINGS_TAB.IMAGE_SEARCH, label: 'settings.image_search.title' },
+  ...(isMac ? [{ id: SETTINGS_TAB.PHONE_IMPORT, label: 'settings.phone_import.title' }] : []),
   { id: SETTINGS_TAB.ADVANCED, label: 'settings.advanced.title' },
   { id: SETTINGS_TAB.SHORTCUTS, label: 'settings.shortcuts.title' },
   { id: SETTINGS_TAB.ABOUT, label: 'settings.about.title' },

@@ -1604,6 +1604,27 @@
       "import": "From EXIF, IPTC and XMP",
       "import_hint": "Import favorites, tags and descriptions during scans and refreshes, preserving local edits."
     },
+    "phone_import": {
+      "title": "iPhone",
+      "section_receiver": "Send from iPhone",
+      "enable": "Receive photos from iPhone",
+      "enable_hint": "Photos sent from the Lap iPhone app on this network are added to Apple Photos, Live Photos included. Each file is only added once.",
+      "status_running": "Listening",
+      "status_stopped": "Off",
+      "address": "Address",
+      "address_hint": "Use the .local address at home. If it doesn't resolve, use the IP address.",
+      "token": "Token",
+      "token_hint": "The iPhone app sends this with every upload. Regenerate it to unpair old devices.",
+      "regenerate": "Regenerate",
+      "copy": "Copy",
+      "copied": "Copied",
+      "unsupported": "Sending photos from iPhone requires macOS.",
+      "section_pair": "Pair the iPhone app",
+      "pair_hint": "Or copy the pairing link and paste it in the Lap iPhone app (needs Universal Clipboard). You can also type the address and token in by hand.",
+      "copy_pair": "Copy pairing link",
+      "qr_hint": "Scan this with the iPhone Camera and tap Open in Lap.",
+      "qr_label": "Pairing QR code"
+    },
     "browse": {
       "section_album": "Album folder",
       "show_subfolder_files": "Show files from subfolders",

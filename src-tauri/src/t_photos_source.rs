@@ -491,6 +491,21 @@ pub fn save_edit(path: &str, jpeg: &[u8]) -> Result<(), String> {
     result
 }
 
+/// Adds a photo or video file to Apple Photos without touching Lap's folders;
+/// a connected Photos folder picks it up through PhotoKit change notifications.
+/// A paired video makes a Live Photo.
+pub fn create_in_photos(file_path: &str, paired_video: Option<&str>) -> Result<String, String> {
+    let video = paired_video.is_none() && crate::t_utils::get_file_type(file_path) == Some(2);
+    native::create(file_path, paired_video, video)
+}
+
+/// Whether a Photos asset still exists outside Recently Deleted.
+pub fn asset_exists(id: &str) -> Result<bool, String> {
+    let json = native::list(&serde_json::json!({ "ids": [id], "everything": true }).to_string())?;
+    let listing: serde_json::Value = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+    Ok(listing["assets"].as_array().is_some_and(|assets| !assets.is_empty()))
+}
+
 /// Adds a local file (and its Live Photo motion file, if paired) to Apple
 /// Photos, syncs it into the connected folder and returns its placeholder path.
 pub fn add_to_photos(file_path: &str, paired_video: Option<&str>) -> Result<String, String> {

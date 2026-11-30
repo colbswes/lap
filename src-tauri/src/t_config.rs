@@ -560,6 +560,17 @@ pub struct AppConfig {
     pub thumbnail_cache_dir: Option<String>,
     pub current_library_id: String,
     pub libraries: Vec<Library>,
+    #[serde(default)]
+    pub phone_import: PhoneImportConfig,
+}
+
+/// iPhone → Apple Photos receiver (see t_phone_import).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PhoneImportConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
 fn default_last_selected_item_index() -> i64 {
@@ -582,6 +593,7 @@ impl Default for AppConfig {
                 state: LibraryState::default(),
                 hidden: false,
             }],
+            phone_import: PhoneImportConfig::default(),
         }
     }
 }
@@ -901,6 +913,7 @@ fn recover_app_config_from_library_dbs() -> Result<AppConfig, String> {
         thumbnail_cache_dir: None,
         current_library_id,
         libraries,
+        phone_import: PhoneImportConfig::default(),
     })
 }
 
