@@ -381,6 +381,8 @@ async function requestConnectApplePhotos() {
 // Photos reports changes through a cheap revision counter; sync only when it moves.
 const syncApplePhotosOnFocus = () => { void syncApplePhotos(); };
 let applePhotosSyncTimer: ReturnType<typeof setInterval> | null = null;
+let phoneImportSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let unlistenPhoneImportReceived: (() => void) | null = null;
 
 const showDesktopTitleBar = isWin || isLinux;
 
@@ -582,6 +584,19 @@ onMounted(async () => {
     void refreshApplePhotosConnection().then(id => { if (id) void syncApplePhotos(); });
     window.addEventListener('focus', syncApplePhotosOnFocus);
     applePhotosSyncTimer = setInterval(syncApplePhotosOnFocus, 15_000);
+    // Sync shortly after phone uploads land so thumbnails and analysis start right away.
+    unlistenPhoneImportReceived = await listen('phone-import-received', () => {
+      if (phoneImportSyncTimer) clearTimeout(phoneImportSyncTimer);
+      phoneImportSyncTimer = setTimeout(async () => {
+        phoneImportSyncTimer = null;
+        if (!applePhotosConnection.albumId) {
+          await refreshApplePhotosConnection();
+        }
+        if (applePhotosConnection.albumId) {
+          void syncApplePhotos(0, true);
+        }
+      }, 750);
+    });
   }
 
   unlistenOpenSharedAlbum = await listen('open-apple-shared-album', (event: any) => {
@@ -641,6 +656,9 @@ onBeforeUnmount(() => {
   unlistenEditAlbumRequested = null;
   window.removeEventListener('focus', syncApplePhotosOnFocus);
   if (applePhotosSyncTimer) clearInterval(applePhotosSyncTimer);
+  if (phoneImportSyncTimer) clearTimeout(phoneImportSyncTimer);
+  unlistenPhoneImportReceived?.();
+  unlistenPhoneImportReceived = null;
   unlistenConnectApplePhotos?.();
   unlistenAutoAnalyze.forEach(unlisten => unlisten());
   unlistenAutoAnalyze = [];

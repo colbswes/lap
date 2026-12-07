@@ -59,16 +59,32 @@ pub fn cancel_file_drag(window: Window, request_id: String) {
     }
 }
 
+#[cfg(test)]
 fn validate_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
+    resolve_drag_paths(paths, &AtomicBool::new(false), crate::t_photos_source::drag_export_path)
+}
+
+fn resolve_drag_paths(
+    paths: Vec<PathBuf>,
+    cancelled: &AtomicBool,
+    export_photos: impl Fn(&str) -> Result<PathBuf, String>,
+) -> Result<Vec<PathBuf>, String> {
     if paths.is_empty() {
         return Err("No files to drag".into());
     }
     let mut seen = HashSet::new();
     let mut files = Vec::new();
     for path in paths {
+        if cancelled.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
         if !path.is_absolute() {
             return Err("Drag paths must be absolute".into());
         }
+        let path = match path.to_str() {
+            Some(path_str) if crate::t_photos_source::is_photos_path(path_str) => export_photos(path_str)?,
+            _ => path,
+        };
         let metadata = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         if !metadata.is_file() {
             return Err(format!("Not a file: {}", path.display()));
@@ -125,9 +141,16 @@ pub async fn start_file_drag(
         .send(format!("Preparing:{request_id}"))
         .map_err(|e| e.to_string())?;
     let preview = normalize_drag_preview(&preview)?;
-    let paths = tauri::async_runtime::spawn_blocking(move || validate_paths(paths))
+    let cancel_resolve = cancelled.clone();
+    let paths = tauri::async_runtime::spawn_blocking(move || {
+        resolve_drag_paths(paths, &cancel_resolve, crate::t_photos_source::drag_export_path)
+    })
         .await
         .map_err(|e| e.to_string())??;
+    if cancelled.load(Ordering::SeqCst) || paths.is_empty() {
+        let _ = on_event.send("Cancel".into());
+        return Ok(());
+    }
     let (tx, rx) = tokio::sync::oneshot::channel();
     let native_session = session.clone();
     let startup_session = session.clone();
@@ -282,5 +305,22 @@ mod tests {
         let result = validate_paths(vec![file.clone(), file.clone()]);
         std::fs::remove_file(&file).unwrap();
         assert_eq!(result.unwrap(), vec![file]);
+    }
+
+    #[test]
+    fn resolves_apple_photos_placeholder_paths_via_exporter() {
+        let exported = std::env::temp_dir().join(format!("lap-photos-drag-{}.heic", uuid::Uuid::new_v4()));
+        std::fs::write(&exported, b"photo").unwrap();
+        let out = exported.clone();
+        let result = resolve_drag_paths(
+            vec![PathBuf::from("/.lap-apple-photos/library/2026/2026-12/IMG_0001.HEIC")],
+            &AtomicBool::new(false),
+            move |placeholder| {
+                assert_eq!(placeholder, "/.lap-apple-photos/library/2026/2026-12/IMG_0001.HEIC");
+                Ok(out.clone())
+            },
+        );
+        std::fs::remove_file(&exported).unwrap();
+        assert_eq!(result.unwrap(), vec![exported]);
     }
 }

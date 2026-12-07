@@ -42,11 +42,18 @@ export async function connectApplePhotos(albumName: string) {
 
 let lastSync = 0;
 let lastRevision = -1;
+let pendingSync = false;
+let pendingForce = false;
 /// Picks up photos added, edited or deleted in Apple Photos. Unless `force` is
 /// set, it only runs when Photos reported a change since the last sync.
 export async function syncApplePhotos(minIntervalMs = 0, force = false) {
-  if (!applePhotosConnection.albumId || applePhotosConnection.busy) return null;
-  if (Date.now() - lastSync < minIntervalMs) return null;
+  if (!applePhotosConnection.albumId) return null;
+  if (applePhotosConnection.busy) {
+    pendingSync = true;
+    pendingForce = pendingForce || force;
+    return null;
+  }
+  if (!force && Date.now() - lastSync < minIntervalMs) return null;
   const revision = Number(await invoke('photos_source_revision').catch(() => -1));
   if (!force && revision >= 0 && revision === lastRevision) return null;
   lastSync = Date.now();
@@ -57,12 +64,18 @@ export async function syncApplePhotos(minIntervalMs = 0, force = false) {
     if (report && report.added + report.removed > 0) {
       await tauriEmit('albums-refreshed', { albums: await getAllAlbums(), refreshFolders: true });
     }
-    if (report?.added > 0) requestAutoAnalyze();
+    if (report?.added > 0 || report?.updated > 0) requestAutoAnalyze();
     return report;
   } catch (error) {
     console.error('Apple Photos sync failed:', error);
     return null;
   } finally {
     applePhotosConnection.busy = false;
+    if (pendingSync) {
+      const followUpForce = pendingForce;
+      pendingSync = false;
+      pendingForce = false;
+      void syncApplePhotos(0, followUpForce);
+    }
   }
 }

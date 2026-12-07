@@ -5,6 +5,7 @@
     :class="{ 'pointer-events-none': !isActive }"
     style="touch-action: none;"
     @wheel.prevent="handleWheel"
+    @mousedown="handleVideoMouseDown"
     @contextmenu="handleContextMenu"
   >
     <div v-if="(!frameReady && posterSrc) || originalUnavailable" class="absolute inset-0 z-5 pointer-events-none flex items-center justify-center">
@@ -90,6 +91,7 @@ import { IconVideoSlash, IconVideoPlay, IconVideoReplay, IconVideoPause } from '
 import videojs from 'video.js/core';
 import 'video.js/dist/video-js.min.css';
 import { getThumbUrl, getAssetSrc, isApplePhotosPath, isLinux, isMac, isWin } from '@/common/utils';
+import { createDragPreview, isWindowDragEdge, startNativeFileDrag } from '@/common/nativeDrag';
 import { isCloudOnlyFile, openFileWithApp } from '@/common/api';
 import zhCN from 'video.js/dist/lang/zh-CN.json';
 import {
@@ -998,7 +1000,43 @@ onMounted(() => {
   window.addEventListener('wheel', handleGlobalPinchWheel, { capture: true, passive: false });
 });
 
+let videoDragOutStart: { x: number; y: number; path: string; preview: number[] } | null = null;
+function finishVideoDragOut() {
+  videoDragOutStart = null;
+  document.removeEventListener('mousemove', trackVideoDragOut, true);
+  document.documentElement.removeEventListener('mouseleave', trackVideoDragOut);
+  document.removeEventListener('mouseup', finishVideoDragOut, true);
+}
+function trackVideoDragOut(event: MouseEvent) {
+  const start = videoDragOutStart;
+  if (!start || !(event.buttons & 1)) return;
+  if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 6 || (event.type !== 'mouseleave' && !isWindowDragEdge(event))) return;
+  finishVideoDragOut();
+  void startNativeFileDrag([start.path], start.preview).catch(error => {
+    console.error('Native video drag failed:', error);
+    toast.error(t('tooltip.drag_out.failed'));
+  });
+}
+function handleVideoMouseDown(event: MouseEvent) {
+  if (event.button !== 0 || props.originalUnavailable || props.isSlideShow || !props.filePath) return;
+  const target = event.target as HTMLElement | null;
+  if (target?.closest('.vjs-control-bar, button, input, a, [role="button"], [role="slider"]')) return;
+  const videoEl = videoElements.value[activeVideo.value];
+  const posterImg = videoContainer.value?.querySelector('img') as HTMLImageElement | null;
+  const previewSource = videoEl && videoEl.videoWidth > 0 ? videoEl : posterImg;
+  videoDragOutStart = {
+    x: event.clientX,
+    y: event.clientY,
+    path: props.filePath,
+    preview: createDragPreview(previewSource),
+  };
+  document.addEventListener('mousemove', trackVideoDragOut, true);
+  document.documentElement.addEventListener('mouseleave', trackVideoDragOut);
+  document.addEventListener('mouseup', finishVideoDragOut, true);
+}
+
 onBeforeUnmount(() => {
+  finishVideoDragOut();
   cancelVideoLoad();
   clearPlaybackFeedback();
   resizeObserver?.disconnect();

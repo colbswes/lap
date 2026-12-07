@@ -116,6 +116,14 @@ mod native {
             network: bool,
             error: *mut *mut c_char,
         ) -> *mut c_char;
+        fn lap_photos_export_file(
+            id: *const c_char,
+            live_video: bool,
+            preferred_name: *const c_char,
+            cache_dir: *const c_char,
+            network: bool,
+            error: *mut *mut c_char,
+        ) -> *mut c_char;
         fn lap_photos_list(request: *const c_char, error: *mut *mut c_char) -> *mut c_char;
         fn lap_photos_revision() -> i64;
         fn lap_photos_shared_albums(error: *mut *mut c_char) -> *mut c_char;
@@ -173,6 +181,33 @@ mod native {
                 };
             }
             Ok(Some(take_string(path)))
+        }
+    }
+
+    pub fn export_file(
+        id: &str,
+        live: bool,
+        preferred_name: &str,
+        cache_dir: &str,
+        network: bool,
+    ) -> Result<String, String> {
+        let id = CString::new(id).map_err(|e| e.to_string())?;
+        let preferred_name = CString::new(preferred_name).map_err(|e| e.to_string())?;
+        let cache_dir = CString::new(cache_dir).map_err(|e| e.to_string())?;
+        let mut error = std::ptr::null_mut();
+        unsafe {
+            let path = lap_photos_export_file(
+                id.as_ptr(),
+                live,
+                preferred_name.as_ptr(),
+                cache_dir.as_ptr(),
+                network,
+                &mut error,
+            );
+            if path.is_null() {
+                return Err(take_error(error).unwrap_or_else(|| "Apple Photos could not export this item.".into()));
+            }
+            Ok(take_string(path))
         }
     }
 
@@ -266,6 +301,9 @@ mod native {
     pub fn media_path(_: &str, _: bool, _: &str, _: bool) -> Result<Option<String>, String> {
         Err(UNSUPPORTED.into())
     }
+    pub fn export_file(_: &str, _: bool, _: &str, _: &str, _: bool) -> Result<String, String> {
+        Err(UNSUPPORTED.into())
+    }
     pub fn revision() -> i64 {
         -1
     }
@@ -301,6 +339,74 @@ pub fn preview_bytes(source: &SourceRef, size: u32) -> Result<Option<Vec<u8>>, S
 
 fn live_cache_dir() -> Result<PathBuf, String> {
     Ok(crate::t_cache_storage::root()?.join("apple-photos-live"))
+}
+
+fn drag_cache_dir() -> Result<PathBuf, String> {
+    Ok(crate::t_cache_storage::root()?.join("apple-photos-drag"))
+}
+
+/// Keeps the drag-out export cache bounded while leaving recently exported files
+/// untouched so active or multi-file Finder drops never lose a file mid-copy.
+fn prune_drag_cache(dir: &Path, limit: u64, min_age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let now = std::time::SystemTime::now();
+    let mut folders = Vec::new();
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(children) = std::fs::read_dir(&path) else { continue };
+        let mut size = 0u64;
+        let mut newest: Option<std::time::SystemTime> = None;
+        for child in children.flatten() {
+            let Ok(meta) = child.metadata() else { continue };
+            if meta.is_file() {
+                size += meta.len();
+                if let Ok(mtime) = meta.modified() {
+                    newest = Some(newest.map_or(mtime, |prev| prev.max(mtime)));
+                }
+            }
+        }
+        if size == 0 {
+            let _ = std::fs::remove_dir_all(&path);
+            continue;
+        }
+        total += size;
+        let old_enough = newest
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age >= min_age);
+        if old_enough {
+            folders.push((newest, size, path));
+        }
+    }
+    folders.sort_by_key(|(mtime, _, _)| *mtime);
+    for (_, size, path) in folders {
+        if total <= limit {
+            break;
+        }
+        if std::fs::remove_dir_all(&path).is_ok() {
+            total = total.saturating_sub(size);
+        }
+    }
+}
+
+/// Materializes an Apple Photos placeholder path to a full-resolution file on disk
+/// with its original filename so native drag-out can hand a real file URL to macOS.
+pub fn drag_export_path(placeholder_path: &str) -> Result<PathBuf, String> {
+    let source = lookup(placeholder_path).ok_or("Item not found in Apple Photos")?;
+    let preferred = Path::new(placeholder_path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dir = drag_cache_dir()?;
+    let exported = native::export_file(
+        &source.asset_id,
+        source.live_video,
+        &preferred,
+        &dir.to_string_lossy(),
+        true,
+    )?;
+    prune_drag_cache(&dir, 1024 * 1024 * 1024, std::time::Duration::from_secs(600));
+    Ok(PathBuf::from(exported))
 }
 
 /// Keeps the Live Photo motion cache bounded; clips are re-fetched on demand.
@@ -830,14 +936,30 @@ pub(crate) fn sync_album_in(
             .map_err(|e| e.to_string())?;
         report.updated += 1;
     }
-    // Favorites and locations changed in Photos win over the catalog's copy.
+    // Favorites, locations, and settled dimensions changed in Photos win over the catalog's copy.
     for asset in &refreshed {
         let (geo_name, admin1, admin2, cc) = crate::t_sqlite::AFile::geocode(asset.latitude, asset.longitude);
         tx.execute(
-            "UPDATE afiles SET is_favorite = ?1, gps_latitude = ?2, gps_longitude = ?3, gps_altitude = ?4,
-                geo_name = ?5, geo_admin1 = ?6, geo_admin2 = ?7, geo_cc = ?8
-             WHERE id IN (SELECT file_id FROM photos_source_files WHERE asset_id = ?9 AND live_video = 0)",
-            params![asset.favorite as i64, asset.latitude, asset.longitude, asset.altitude, geo_name, admin1, admin2, cc, asset.id],
+            "UPDATE afiles SET is_favorite = ?1, modified_at = ?2,
+                width = CASE WHEN ?3 > 0 THEN ?3 ELSE width END,
+                height = CASE WHEN ?4 > 0 THEN ?4 ELSE height END,
+                gps_latitude = ?5, gps_longitude = ?6, gps_altitude = ?7,
+                geo_name = ?8, geo_admin1 = ?9, geo_admin2 = ?10, geo_cc = ?11
+             WHERE id IN (SELECT file_id FROM photos_source_files WHERE asset_id = ?12 AND live_video = 0)",
+            params![
+                asset.favorite as i64,
+                asset.modified,
+                asset.width,
+                asset.height,
+                asset.latitude,
+                asset.longitude,
+                asset.altitude,
+                geo_name,
+                admin1,
+                admin2,
+                cc,
+                asset.id
+            ],
         )
         .map_err(|e| e.to_string())?;
     }
@@ -941,7 +1063,7 @@ fn sync_album(album_id: i64) -> Result<SyncReport, String> {
 fn emit_refresh(app: &tauri::AppHandle) {
     use tauri::Emitter;
     let _ = app.emit("library-folder-sync-finished", ());
-    let _ = app.emit("library-total-refreshed", ());
+    let _ = app.emit("library-total-refreshed", serde_json::json!({ "source": "apple-photos" }));
 }
 
 #[derive(Debug, Serialize)]

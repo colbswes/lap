@@ -12,6 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
+use tauri::Emitter;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -20,6 +21,7 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+static APP: Lazy<Mutex<Option<tauri::AppHandle>>> = Lazy::new(|| Mutex::new(None));
 static SERVER: Lazy<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>> = Lazy::new(|| Mutex::new(None));
 /// Serializes imports so the hash log and PhotoKit see one file at a time.
 static IMPORT_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
@@ -36,7 +38,10 @@ pub struct PhoneImportInfo {
 }
 
 /// Starts the receiver at launch when the user left it enabled.
-pub fn init() {
+pub fn init(app: tauri::AppHandle) {
+    if let Ok(mut slot) = APP.lock() {
+        *slot = Some(app);
+    }
     match crate::t_config::load_app_config() {
         Ok(config) if config.phone_import.enabled => {
             if let Err(error) = start() {
@@ -44,6 +49,14 @@ pub fn init() {
             }
         }
         _ => {}
+    }
+}
+
+fn notify_import_received(id: &str) {
+    if let Ok(slot) = APP.lock() {
+        if let Some(app) = slot.as_ref() {
+            let _ = app.emit("phone-import-received", serde_json::json!({ "id": id }));
+        }
     }
 }
 
@@ -360,6 +373,7 @@ async fn receive(stream: &mut TcpStream, mut pending: Vec<u8>, request: &Request
         cleanup(named, video).await;
         let id = created.map_err(|error| ("500 Internal Server Error", error))?;
         remember_imported(&hash, &id);
+        notify_import_received(&id);
         Ok(serde_json::json!({ "ok": true, "id": id }))
     }
     .await;

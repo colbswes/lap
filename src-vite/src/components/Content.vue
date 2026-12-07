@@ -6200,7 +6200,7 @@ onMounted( async() => {
       return;
     }
     if (isScanStreamingMode.value) return;
-    if (config.main.sidebarIndex === SIDEBAR.ALBUM) {
+    if (config.main.sidebarIndex === SIDEBAR.ALBUM || event?.payload?.source === 'apple-photos') {
       pendingInitialSelectedIndex = selectedItemIndex.value;
       hasRestoredInitialSelection = false;
       updateContent(true);
@@ -6718,7 +6718,7 @@ onMounted( async() => {
     if (!invalidate) {
       if (fileList.value.length === 0) return;
       const missingFiles = fileList.value.filter(
-        (file: any) => file && !file.isPlaceholder && (!file.thumbnail || file.rawThumbnailStale) && readyIds.has(Number(file.id || 0))
+        (file: any) => file && !file.isPlaceholder && (!file.thumbnail || file.thumbnail === thumbnailPlaceholder || file.rawThumbnailStale) && readyIds.has(Number(file.id || 0))
       );
       if (missingFiles.length > 0) getFileListThumb(missingFiles);
       return;
@@ -11784,7 +11784,7 @@ async function getFileListThumb(files: any[], { bustCache = false, viewportBound
   refreshThumbnailViewport();
 
   const candidates = files.filter((file: any) => isRealFileItem(file)
-    && (bustCache || !file.thumbnail || file.rawThumbnailStale || !checkedThumbnailFiles.has(Number(file.id)))
+    && (bustCache || !file.thumbnail || file.thumbnail === thumbnailPlaceholder || file.rawThumbnailStale || !checkedThumbnailFiles.has(Number(file.id)))
     && (!viewportBound || thumbnailPriorities.has(Number(file.id))));
   const load = async (file: any) => {
     // Explicit setting changes survive file-object replacement and album switches.

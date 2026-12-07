@@ -31,17 +31,20 @@ export function isWindowDragEdge(event: MouseEvent): boolean {
     || event.clientY >= window.innerHeight - margin;
 }
 
-// Render synchronously from an already loaded thumbnail; no original decoding or fetch.
-export function createDragPreview(image?: HTMLImageElement | null): number[] {
+// Render synchronously from an already loaded thumbnail or video frame; no original decoding or fetch.
+export function createDragPreview(image?: HTMLImageElement | HTMLVideoElement | null): number[] {
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = 96;
   const context = canvas.getContext('2d')!;
   context.fillStyle = '#64748b';
   context.fillRect(12, 12, 72, 72);
-  if (image?.complete && image.naturalWidth) {
-    const scale = Math.min(96 / image.naturalWidth, 96 / image.naturalHeight);
-    const width = image.naturalWidth * scale;
-    const height = image.naturalHeight * scale;
+  const isVideo = typeof HTMLVideoElement !== 'undefined' && image instanceof HTMLVideoElement;
+  const naturalWidth = isVideo ? image.videoWidth : (image?.complete ? image.naturalWidth : 0);
+  const naturalHeight = isVideo ? image.videoHeight : (image?.complete ? image.naturalHeight : 0);
+  if (image && naturalWidth && naturalHeight) {
+    const scale = Math.min(96 / naturalWidth, 96 / naturalHeight);
+    const width = naturalWidth * scale;
+    const height = naturalHeight * scale;
     try {
       context.clearRect(0, 0, 96, 96);
       context.drawImage(image, (96 - width) / 2, (96 - height) / 2, width, height);

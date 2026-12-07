@@ -73,6 +73,85 @@ static NSData *encodeJPEG(CGImageRef pixels, double quality) {
     return ok ? output : nil;
 }
 
+static NSData *decodeThumbnailFromData(NSData *data, CGFloat edge, double quality) {
+    if (!data.length) return nil;
+    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+    if (!source) return nil;
+    NSDictionary *thumbOptions = @{
+        (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @((NSInteger)MAX(edge, 64.0)),
+    };
+    CGImageRef pixels = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)thumbOptions);
+    CFRelease(source);
+    if (!pixels) return nil;
+    NSData *jpeg = encodeJPEG(pixels, quality);
+    CGImageRelease(pixels);
+    return jpeg;
+}
+
+static NSData *fallbackImageJPEG(PHAsset *asset, CGFloat edge, BOOL network, double quality, BOOL *inCloudOut) {
+    PHImageRequestOptions *options = [[PHImageRequestOptions alloc] init];
+    options.synchronous = YES;
+    options.networkAccessAllowed = network;
+    options.version = PHImageRequestOptionsVersionCurrent;
+    __block NSData *imageData = nil;
+    __block NSDictionary *details = nil;
+    [sourceImageManager() requestImageDataAndOrientationForAsset:asset options:options
+        resultHandler:^(NSData *data, __unused NSString *uti, __unused CGImagePropertyOrientation orientation, NSDictionary *info) {
+        imageData = data;
+        details = info;
+    }];
+    if (!imageData.length) {
+        if (inCloudOut && !network && [details[PHImageResultIsInCloudKey] boolValue]) *inCloudOut = YES;
+        return nil;
+    }
+    return decodeThumbnailFromData(imageData, edge, quality);
+}
+
+static NSData *fallbackVideoJPEG(PHAsset *asset, CGFloat edge, BOOL network, double quality, BOOL *inCloudOut) {
+    PHVideoRequestOptions *options = [[PHVideoRequestOptions alloc] init];
+    options.networkAccessAllowed = network;
+    options.version = PHVideoRequestOptionsVersionCurrent;
+    options.deliveryMode = PHVideoRequestOptionsDeliveryModeFastFormat;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block AVAsset *video = nil;
+    __block NSDictionary *details = nil;
+    PHImageRequestID request = [[PHImageManager defaultManager] requestAVAssetForVideo:asset options:options
+        resultHandler:^(AVAsset *value, __unused AVAudioMix *mix, NSDictionary *info) {
+        video = value;
+        details = info;
+        dispatch_semaphore_signal(done);
+    }];
+    int64_t timeoutSecs = network ? 60 : 15;
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, timeoutSecs * NSEC_PER_SEC)) != 0) {
+        [[PHImageManager defaultManager] cancelImageRequest:request];
+        return nil;
+    }
+    if (!video) {
+        if (inCloudOut && !network && [details[PHImageResultIsInCloudKey] boolValue]) *inCloudOut = YES;
+        return nil;
+    }
+    AVAssetImageGenerator *generator = [AVAssetImageGenerator assetImageGeneratorWithAsset:video];
+    generator.appliesPreferredTrackTransform = YES;
+    generator.maximumSize = CGSizeMake(edge, edge);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CMTime duration = video.duration;
+    CMTime time = CMTIME_IS_NUMERIC(duration) && CMTimeGetSeconds(duration) > 1.0
+        ? CMTimeMakeWithSeconds(MIN(1.0, CMTimeGetSeconds(duration) * 0.1), 600)
+        : kCMTimeZero;
+    CGImageRef frame = [generator copyCGImageAtTime:time actualTime:NULL error:NULL];
+    if (!frame && CMTimeCompare(time, kCMTimeZero) != 0) {
+        frame = [generator copyCGImageAtTime:kCMTimeZero actualTime:NULL error:NULL];
+    }
+#pragma clang diagnostic pop
+    if (!frame) return nil;
+    NSData *jpeg = encodeJPEG(frame, quality);
+    CGImageRelease(frame);
+    return jpeg;
+}
+
 /// Renders the asset's current version as an upright JPEG whose longer edge is
 /// at most `size` pixels. `network` allows downloading iCloud originals.
 /// Returns malloc'd bytes (free with lap_free_string) or NULL with *errorOut set.
@@ -91,25 +170,46 @@ extern "C" uint8_t *lap_photos_image(const char *identifier, uint32_t size, bool
         options.resizeMode = PHImageRequestOptionsResizeModeFast;
         options.version = PHImageRequestOptionsVersionCurrent;
         CGFloat edge = MAX(size, 64u);
+        double quality = size <= 1024 ? 0.82 : 0.9;
         CGFloat scale = MIN(1.0, edge / (CGFloat)MAX(MAX(asset.pixelWidth, asset.pixelHeight), (NSUInteger)1));
         CGSize target = asset.pixelWidth && asset.pixelHeight
             ? CGSizeMake(MAX(1.0, round(asset.pixelWidth * scale)), MAX(1.0, round(asset.pixelHeight * scale)))
             : CGSizeMake(edge, edge);
-        __block NSImage *result;
-        __block NSDictionary *details;
+        __block NSImage *result = nil;
+        __block NSDictionary *details = nil;
         [sourceImageManager() requestImageForAsset:asset targetSize:target contentMode:PHImageContentModeAspectFit
             options:options resultHandler:^(NSImage *value, NSDictionary *info) {
             result = value;
             details = info;
         }];
+        __block BOOL inCloud = !network && [details[PHImageResultIsInCloudKey] boolValue];
+        // Freshly imported assets may not have Photos' high-quality derivative built yet;
+        // try a fast local rendition before falling back to the local original resource.
         if (!result) {
-            if (!network && [details[PHImageResultIsInCloudKey] boolValue]) return NULL;
+            options.deliveryMode = PHImageRequestOptionsDeliveryModeFastFormat;
+            [sourceImageManager() requestImageForAsset:asset targetSize:target contentMode:PHImageContentModeAspectFit
+                options:options resultHandler:^(NSImage *value, NSDictionary *info) {
+                if (value) result = value;
+                if (!value && !network && [info[PHImageResultIsInCloudKey] boolValue]) inCloud = YES;
+            }];
+        }
+        NSData *jpeg = nil;
+        if (result) {
+            CGImageRef pixels = [result CGImageForProposedRect:NULL context:nil hints:nil];
+            jpeg = pixels ? encodeJPEG(pixels, quality) : nil;
+        }
+        if (!jpeg.length) {
+            if (asset.mediaType == PHAssetMediaTypeVideo) {
+                jpeg = fallbackVideoJPEG(asset, edge, network, quality, &inCloud);
+            } else if (asset.mediaType == PHAssetMediaTypeImage) {
+                jpeg = fallbackImageJPEG(asset, edge, network, quality, &inCloud);
+            }
+        }
+        if (!jpeg.length) {
+            if (inCloud) return NULL;
             setError(errorOut, [details[PHImageErrorKey] localizedDescription] ?: @"Photos could not render this item.");
             return NULL;
         }
-        CGImageRef pixels = [result CGImageForProposedRect:NULL context:nil hints:nil];
-        NSData *jpeg = pixels ? encodeJPEG(pixels, size <= 1024 ? 0.82 : 0.9) : nil;
-        if (!jpeg.length) { setError(errorOut, @"Photos returned an unreadable image."); return NULL; }
         uint8_t *bytes = (uint8_t *)malloc(jpeg.length);
         if (!bytes) { setError(errorOut, @"Out of memory."); return NULL; }
         memcpy(bytes, jpeg.bytes, jpeg.length);
@@ -180,6 +280,131 @@ static NSString *liveVideoPath(PHAsset *asset, BOOL network, NSString *cacheDir,
         return nil;
     }
     return path;
+}
+
+static PHAssetResource *pickExportResource(PHAsset *asset, BOOL liveVideo) {
+    NSArray<PHAssetResource *> *resources = [PHAssetResource assetResourcesForAsset:asset];
+    auto findType = ^PHAssetResource *(PHAssetResourceType type) {
+        for (PHAssetResource *resource in resources) {
+            if (resource.type == type) return resource;
+        }
+        return nil;
+    };
+    if (liveVideo) {
+        return findType(PHAssetResourceTypeFullSizePairedVideo) ?: findType(PHAssetResourceTypePairedVideo);
+    }
+    if (asset.mediaType == PHAssetMediaTypeVideo) {
+        return findType(PHAssetResourceTypeFullSizeVideo) ?: findType(PHAssetResourceTypeVideo);
+    }
+    return findType(PHAssetResourceTypeFullSizePhoto)
+        ?: findType(PHAssetResourceTypePhoto)
+        ?: findType(PHAssetResourceTypeAlternatePhoto)
+        ?: resources.firstObject;
+}
+
+static BOOL sameExtension(NSString *a, NSString *b) {
+    if ([a caseInsensitiveCompare:b] == NSOrderedSame) return YES;
+    BOOL aJpeg = [a caseInsensitiveCompare:@"jpg"] == NSOrderedSame || [a caseInsensitiveCompare:@"jpeg"] == NSOrderedSame;
+    BOOL bJpeg = [b caseInsensitiveCompare:@"jpg"] == NSOrderedSame || [b caseInsensitiveCompare:@"jpeg"] == NSOrderedSame;
+    return aJpeg && bJpeg;
+}
+
+/// Exports the asset's full-resolution current version (edited if present, else original)
+/// into `cacheDir/<asset-stamp>/<filename>` so Finder/other apps can copy it via drag-out.
+extern "C" char *lap_photos_export_file(
+    const char *identifier,
+    bool liveVideo,
+    const char *preferredName,
+    const char *cacheDir,
+    bool network,
+    char **errorOut
+) {
+    @autoreleasepool {
+        NSString *error = nil;
+        if (!authorize(&error)) { setError(errorOut, error); return NULL; }
+        PHAsset *asset = sourceAsset(identifier);
+        if (!asset) { setError(errorOut, @"This item is no longer in Apple Photos."); return NULL; }
+        PHAssetResource *chosen = pickExportResource(asset, liveVideo);
+        if (!chosen) { setError(errorOut, @"Apple Photos has no exportable file for this item."); return NULL; }
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        NSString *resourceName = chosen.originalFilename ?: @"";
+#pragma clang diagnostic pop
+        NSString *wanted = preferredName ? [[NSString stringWithUTF8String:preferredName] lastPathComponent] : @"";
+        wanted = [wanted stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+        wanted = [wanted stringByReplacingOccurrencesOfString:@":" withString:@"_"];
+        if (!wanted.length || [wanted isEqualToString:@"."] || [wanted isEqualToString:@".."]) {
+            wanted = resourceName.length ? resourceName : (asset.mediaType == PHAssetMediaTypeVideo || liveVideo ? @"video.mov" : @"photo.jpg");
+        }
+        NSString *resourceExt = resourceName.pathExtension;
+        NSString *wantedExt = wanted.pathExtension;
+        if (resourceExt.length && (!wantedExt.length || !sameExtension(wantedExt, resourceExt))) {
+            NSString *stem = wantedExt.length ? [wanted stringByDeletingPathExtension] : wanted;
+            if (!stem.length) stem = @"photo";
+            wanted = [stem stringByAppendingPathExtension:resourceExt];
+        }
+
+        NSString *stamp = [NSString stringWithFormat:@"%lld", (long long)asset.modificationDate.timeIntervalSince1970];
+        NSString *subdir = [[asset.localIdentifier stringByReplacingOccurrencesOfString:@"/" withString:@"_"]
+            stringByAppendingFormat:@"-%@-%ld", stamp, (long)chosen.type];
+        NSString *rootDir = [NSString stringWithUTF8String:cacheDir];
+        NSString *destDir = [rootDir stringByAppendingPathComponent:subdir];
+        NSString *destPath = [destDir stringByAppendingPathComponent:wanted];
+        NSFileManager *files = NSFileManager.defaultManager;
+        if ([files fileExistsAtPath:destPath]) {
+            [files setAttributes:@{NSFileModificationDate: NSDate.date} ofItemAtPath:destPath error:NULL];
+            return strdup(destPath.UTF8String);
+        }
+
+        [files createDirectoryAtPath:destDir withIntermediateDirectories:YES attributes:nil error:NULL];
+        NSString *partial = [destPath stringByAppendingFormat:@".%@.part", NSUUID.UUID.UUIDString];
+
+        BOOL wrote = NO;
+        // Local videos can be cloned instantaneously on APFS instead of streaming bytes.
+        if (!liveVideo && asset.mediaType == PHAssetMediaTypeVideo) {
+            NSString *ignoreErr = nil;
+            NSString *localPath = videoPath(asset, NO, PHVideoRequestOptionsVersionCurrent, &ignoreErr);
+            if (localPath.length && [files fileExistsAtPath:localPath]) {
+                NSString *localExt = localPath.pathExtension;
+                if (localExt.length && !sameExtension(wanted.pathExtension, localExt)) {
+                    NSString *stem = wanted.pathExtension.length ? [wanted stringByDeletingPathExtension] : wanted;
+                    destPath = [destDir stringByAppendingPathComponent:[stem stringByAppendingPathExtension:localExt]];
+                    partial = [destPath stringByAppendingFormat:@".%@.part", NSUUID.UUID.UUIDString];
+                }
+                if ([files fileExistsAtPath:destPath]) {
+                    [files setAttributes:@{NSFileModificationDate: NSDate.date} ofItemAtPath:destPath error:NULL];
+                    return strdup(destPath.UTF8String);
+                }
+                wrote = [files copyItemAtPath:localPath toPath:partial error:NULL];
+            }
+        }
+
+        if (!wrote) {
+            PHAssetResourceRequestOptions *options = [[PHAssetResourceRequestOptions alloc] init];
+            options.networkAccessAllowed = network;
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            __block NSError *failure = nil;
+            [[PHAssetResourceManager defaultManager] writeDataForAssetResource:chosen toFile:[NSURL fileURLWithPath:partial]
+                options:options completionHandler:^(NSError *value) {
+                failure = value;
+                dispatch_semaphore_signal(done);
+            }];
+            if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC)) != 0 || failure) {
+                [files removeItemAtPath:partial error:NULL];
+                setError(errorOut, failure.localizedDescription ?: @"Apple Photos could not export this item.");
+                return NULL;
+            }
+        }
+
+        [files removeItemAtPath:destPath error:NULL];
+        if (![files moveItemAtPath:partial toPath:destPath error:NULL]) {
+            [files removeItemAtPath:partial error:NULL];
+            setError(errorOut, @"Could not prepare this Apple Photos item for dragging.");
+            return NULL;
+        }
+        return strdup(destPath.UTF8String);
+    }
 }
 
 /// kind 0: the asset's video, read in place from the Photos library.

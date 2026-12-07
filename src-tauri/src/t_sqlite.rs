@@ -8730,7 +8730,11 @@ impl AThumb {
         };
         let (thumb_data, error_code) = match crate::t_photos_source::thumbnail_bytes(&source, thumbnail_size) {
             Ok(Some(data)) => (Some(data), 0),
-            Ok(None) | Err(_) => (None, 1),
+            Ok(None) => (None, 1),
+            Err(err) => {
+                eprintln!("Apple Photos thumbnail failed for {file_path}: {err}");
+                (None, 1)
+            }
         };
         let thumb_mtime = Some(source.modified);
         let thumb_key = thumb_data.is_some().then(|| {
@@ -9139,6 +9143,11 @@ impl AThumb {
             remember_refresh_failure(refresh_failure_key("thumbnail", file_id),
                 Self::failure_version(file_id, file_path, thumbnail_size, orientation, prefer_embedded_raw_thumbnail),
                 "Thumbnail generation failed".into(), false);
+            // Apple Photos items may be in iCloud or still settling after import;
+            // keep the failure in-memory only so we don't permanently poison athumbs.
+            if crate::t_photos_source::is_photos_path(file_path) {
+                return Ok(Some(athumb));
+            }
             if Self::fetch_record(file_id)?.is_some_and(|(old, _)| old.error_code == 0) {
                 return Ok(Some(athumb));
             }
@@ -10250,18 +10259,40 @@ impl Person {
         let full_path = std::path::Path::new(&folder_path).join(&file_name);
         let load_original = || -> Option<(image::DynamicImage, u32, u32)> {
             let path = full_path.to_string_lossy();
-            if !t_utils::content_readable(&path) { return None; }
-            let data = if let Some(ts) = video_ts {
-                // Found by the video scan: crop from the frame the face was detected in.
-                crate::t_video::get_video_frame_at_sync(&path, ts, t_common::VIDEO_SCAN_FRAME_SIZE)
+            let data = if crate::t_photos_source::is_photos_path(&path) {
+                let source = crate::t_photos_source::lookup(&path)?;
+                if let Some(ts) = video_ts {
+                    let media = crate::t_photos_source::media_path(&source).ok().flatten()?;
+                    crate::t_video::get_video_frame_at_sync(
+                        &media.to_string_lossy(),
+                        ts,
+                        t_common::VIDEO_SCAN_FRAME_SIZE,
+                    )
                     .ok()
                     .flatten()?
-            } else if file_type == 2 {
-                crate::t_video::get_video_thumbnail_sync(&path, t_common::FACE_DECODE_SIZE, None, None)
-                    .ok()
-                    .flatten()?
+                } else if file_type == 2 {
+                    crate::t_photos_source::thumbnail_bytes(&source, t_common::FACE_DECODE_SIZE)
+                        .ok()
+                        .flatten()?
+                } else {
+                    crate::t_photos_source::preview_bytes(&source, t_common::FACE_DECODE_SIZE)
+                        .ok()
+                        .flatten()?
+                }
             } else {
-                t_image::decode_upright_for_faces(&path, t_common::FACE_DECODE_SIZE)?
+                if !t_utils::content_readable(&path) { return None; }
+                if let Some(ts) = video_ts {
+                    // Found by the video scan: crop from the frame the face was detected in.
+                    crate::t_video::get_video_frame_at_sync(&path, ts, t_common::VIDEO_SCAN_FRAME_SIZE)
+                        .ok()
+                        .flatten()?
+                } else if file_type == 2 {
+                    crate::t_video::get_video_thumbnail_sync(&path, t_common::FACE_DECODE_SIZE, None, None)
+                        .ok()
+                        .flatten()?
+                } else {
+                    t_image::decode_upright_for_faces(&path, t_common::FACE_DECODE_SIZE)?
+                }
             };
             let img = image::load_from_memory(&data).ok()?;
             let (w, h) = img.dimensions();

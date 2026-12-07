@@ -164,7 +164,7 @@ async fn main() {
             if let Err(error) = t_http::init_original_media_server(_app.handle()) {
                 eprintln!("Failed to initialize original media server: {error}");
             }
-            t_phone_import::init();
+            t_phone_import::init(_app.handle().clone());
 
             t_startup::mark(&_app.handle(), "setup-ready");
 

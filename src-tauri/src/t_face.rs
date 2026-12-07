@@ -934,6 +934,22 @@ fn is_human_false_positive_in_pet(face: &FaceBox, pets: &[Detection]) -> bool {
 /// and falls back to the stored thumbnail; for videos, prefers the stored thumbnail (matching
 /// the preview/cover frame) and falls back to extracting a frame from the local video.
 pub(crate) fn decode_image_for_faces(file_id: i64, file_path: &str) -> Option<Vec<u8>> {
+    if crate::t_photos_source::is_photos_path(file_path) {
+        let source = crate::t_photos_source::lookup(file_path);
+        let decoded = source.as_ref().and_then(|src| {
+            if crate::t_utils::get_file_type(file_path) == Some(2) {
+                crate::t_photos_source::thumbnail_bytes(src, t_common::FACE_DECODE_SIZE).ok().flatten()
+            } else {
+                crate::t_photos_source::preview_bytes(src, t_common::FACE_DECODE_SIZE).ok().flatten()
+            }
+        });
+        return decoded.or_else(|| {
+            t_sqlite::AThumb::fetch(file_id)
+                .ok()
+                .flatten()
+                .and_then(|thumb| thumb.thumb_data)
+        });
+    }
     let original_local = !crate::t_utils::is_cloud_only_path(file_path)
         && crate::t_utils::content_readable(file_path);
     if crate::t_utils::get_file_type(file_path) == Some(2) {

@@ -1860,7 +1860,7 @@ let dragOutStart: { x: number; y: number; path: string; preview: number[] } | nu
 function trackImageDragOut(event: MouseEvent) {
   const start = dragOutStart;
   if (!start || !(event.buttons & 1)) return;
-  if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 6 || !isWindowDragEdge(event)) return;
+  if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 6 || (event.type !== 'mouseleave' && !isWindowDragEdge(event))) return;
   mouseDragNavDeltaX.value = 0;
   mouseDragNavDeltaY.value = 0;
   finishImageMouseDrag(false);
@@ -1877,7 +1877,7 @@ const handleImageMouseDown = (event: MouseEvent) => {
   updatePosition();
 
   if (event.button === 0) {     // left click: drag image
-    if (!props.originalUnavailable && !props.isSlideShow && props.filePath) {
+    if (!props.originalUnavailable && !props.isSlideShow && !isDrawingFace.value && props.filePath) {
       dragOutStart = {
         x: event.clientX, y: event.clientY, path: props.filePath,
         preview: createDragPreview(event.target as HTMLImageElement),
