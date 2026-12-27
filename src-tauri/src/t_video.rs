@@ -23,8 +23,10 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Duration;
 use tauri::{AppHandle, Manager};
 use tokio::sync::{Mutex, oneshot};
+use tokio::time::Instant;
 
 static SIDE_CAR_DIR: OnceCell<PathBuf> = OnceCell::new();
 const PROCESS_TIMEOUT_SECS: u64 = 30;
@@ -324,6 +326,7 @@ enum ThumbnailStrategy {
 struct ThumbnailProbeInfo {
     fmt: String,
     v_codec: String,
+    is_hlg: bool,
 }
 
 impl ThumbnailProbeInfo {
@@ -332,21 +335,29 @@ impl ThumbnailProbeInfo {
             .as_str()
             .unwrap_or("")
             .to_lowercase();
-        let v_codec = probe["streams"]
-            .as_array()
-            .and_then(|streams| {
-                streams.iter().find_map(|s| {
-                    if s["codec_type"].as_str().unwrap_or("") == "video" {
-                        Some(s["codec_name"].as_str().unwrap_or("").to_lowercase())
-                    } else {
-                        None
-                    }
-                })
-            })
-            .unwrap_or_default();
+        // Match FFmpeg's 0:v:0 stream selector.
+        let video = probe["streams"].as_array().and_then(|streams| {
+            streams.iter().find(|stream| stream["codec_type"] == "video")
+        });
+        let v_codec = video
+            .and_then(|stream| stream["codec_name"].as_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let is_hlg = video.is_some_and(|stream| stream["color_transfer"] == "arib-std-b67");
 
-        Self { fmt, v_codec }
+        Self { fmt, v_codec, is_hlg }
     }
+}
+
+fn hlg_thumbnail_filter(scale_filter: &str) -> String {
+    // Resize before the floating-point conversion. The decoded frame carries
+    // the input transfer, primaries, matrix and range into zscale.
+    // Chroma-subsampled frames need even dimensions for zscale.
+    // JPEG decoders expect full-range YCbCr with the BT.601 matrix.
+    format!(
+        "{scale_filter}:force_divisible_by=2,zscale=transfer=linear,format=gbrpf32le,tonemap=mobius:desat=0,\
+         zscale=primaries=bt709:transfer=iec61966-2-1:matrix=170m:range=full,format=yuvj420p"
+    )
 }
 
 fn choose_thumbnail_strategy(
@@ -446,7 +457,7 @@ async fn run_thumbnail_command(
     filter: &str,
     stream_map: &str,
     strategy: ThumbnailStrategy,
-    timeout_secs: u64,
+    deadline: Instant,
 ) -> Result<Option<Vec<u8>>, String> {
     let mut cmd = ffmpeg_command(false);
 
@@ -492,12 +503,7 @@ async fn run_thumbnail_command(
         .spawn()
         .map_err(|e| e.to_string())?;
 
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(timeout_secs),
-        child.wait_with_output(),
-    )
-    .await
-    {
+    match tokio::time::timeout_at(deadline, child.wait_with_output()).await {
         Ok(Ok(output)) if output.status.success() && !output.stdout.is_empty() => {
             Ok(Some(output.stdout))
         }
@@ -509,10 +515,7 @@ async fn run_thumbnail_command(
             Err(err.to_string())
         }
         Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err(format!(
-            "thumbnail extraction timed out after {}s",
-            timeout_secs
-        )),
+        Err(_) => Err("thumbnail extraction timed out".to_string()),
     }
 }
 
@@ -526,7 +529,8 @@ pub async fn get_video_thumbnail(
     crate::t_utils::require_local_content(std::path::Path::new(file_path))
         .map_err(|error| error.to_string())?;
     let probe = probe_json_async(file_path).await.ok();
-    let stream_map = if crate::t_image::is_heic_path(file_path) {
+    let is_heif = crate::t_image::is_heic_path(file_path);
+    let stream_map = if is_heif {
         heif_primary_image(probe.as_ref().ok_or("Cannot probe HEIF primary image")?)?.0
     } else {
         "0:v:0".to_string()
@@ -564,47 +568,56 @@ pub async fn get_video_thumbnail(
             }
         });
 
-    match run_thumbnail_command(file_path, &ffmpeg_threads, &filter, &stream_map, primary_strategy, 20).await {
+    let hlg_filter = (!is_heif && probe_info.as_ref().is_some_and(|info| info.is_hlg))
+        .then(|| hlg_thumbnail_filter(&filter));
+
+    let hlg_filter = hlg_filter.as_deref();
+    let probe_info = probe_info.as_ref();
+    let filter = filter.as_str();
+    let ffmpeg_threads = ffmpeg_threads.as_str();
+    let stream_map = stream_map.as_str();
+    let extract = |strategy, timeout_secs| async move {
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        if let Some(hlg_filter) = hlg_filter {
+            // Keep five seconds for the original extraction if conversion fails
+            // or stalls. A fast failure leaves the rest of the budget available.
+            let conversion_deadline = deadline - Duration::from_secs(5);
+            match run_thumbnail_command(
+                file_path, ffmpeg_threads, hlg_filter, stream_map, strategy, conversion_deadline,
+            )
+            .await
+            {
+                Ok(result) => return Ok(result),
+                Err(err) => {
+                    eprintln!("HLG thumbnail conversion failed for {file_path}: {err}");
+                }
+            }
+        }
+        // Let the original extraction's error drive the existing seek retries.
+        run_thumbnail_command(file_path, ffmpeg_threads, filter, stream_map, strategy, deadline)
+            .await
+    };
+
+    match extract(primary_strategy, 20).await {
         Ok(result) => return Ok(result),
         Err(err) => {
             if should_retry_thumbnail_with_slow_seek(
-                probe_info.as_ref(),
+                probe_info,
                 &primary_strategy,
                 seek_time,
                 &err,
             ) {
-                if let Ok(result) = run_thumbnail_command(
-                    file_path,
-                    &ffmpeg_threads,
-                    &filter,
-                    &stream_map,
-                    ThumbnailStrategy::SlowSeek(seek_time),
-                    20,
-                )
-                .await
-                {
+                if let Ok(result) = extract(ThumbnailStrategy::SlowSeek(seek_time), 20).await {
                     return Ok(result);
                 }
             }
         }
     }
 
-    match run_thumbnail_command(
-        file_path,
-        &ffmpeg_threads,
-        &filter,
-        &stream_map,
-        ThumbnailStrategy::FirstFrame,
-        15,
-    )
-    .await
-    {
+    match extract(ThumbnailStrategy::FirstFrame, 15).await {
         Ok(result) => Ok(result),
         Err(err) => {
-            eprintln!(
-                "FFmpeg total thumbnail failure for {}. Err: {}",
-                file_path, err
-            );
+            eprintln!("FFmpeg total thumbnail failure for {file_path}. Err: {err}");
             Ok(None)
         }
     }
@@ -617,10 +630,10 @@ pub async fn get_video_frame_at(file_path: &str, secs: u64, size: u32) -> Result
     let threads = thumbnail_ffmpeg_threads().to_string();
     let filter = format!("scale=w={size}:h={size}:force_original_aspect_ratio=decrease");
     let strategy = if secs == 0 { ThumbnailStrategy::FirstFrame } else { ThumbnailStrategy::FastSeek(secs) };
-    match run_thumbnail_command(file_path, &threads, &filter, "0:v:0", strategy, 20).await {
+    match run_thumbnail_command(file_path, &threads, &filter, "0:v:0", strategy, Instant::now() + Duration::from_secs(20)).await {
         Ok(Some(frame)) => Ok(Some(frame)),
         // Seeking past the last keyframe of some files yields nothing; fall back to decoding.
-        _ if secs > 0 => run_thumbnail_command(file_path, &threads, &filter, "0:v:0", ThumbnailStrategy::SlowSeek(secs), 30).await,
+        _ if secs > 0 => run_thumbnail_command(file_path, &threads, &filter, "0:v:0", ThumbnailStrategy::SlowSeek(secs), Instant::now() + Duration::from_secs(30)).await,
         other => other,
     }
 }

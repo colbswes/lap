@@ -63,7 +63,7 @@ test('ordinary and collection query snapshots include the independent Favorite c
     currentQuerySource: ref('query'), currentCollectionId: ref(null), currentSmartQueryParams: ref(null),
     currentSearchFileIds: ref([]), createRandomSeed: () => 1, categorySortForGroup: () => 0,
     effectiveGroupBy: ref(0) };
-  const queryStart = between('async function getFileList(', "  if (sourceContext?.source === 'smart') {");
+  const queryStart = between('async function getFileList(', '  // Set loading state');
   const collectionStart = between('async function getCollectionFileList(', '  isLoading.value = true;');
   const api = new Function(...Object.keys(deps), ts.transpile(queryStart + '}\n' + collectionStart + '}\n',
     { target: ts.ScriptTarget.ES2022 }) + ';return {getFileList, getCollectionFileList};')(...Object.values(deps));

@@ -10,6 +10,7 @@ export const SIDEBAR = {
   LOCATION: 7,
   CAMERA: 8,
   EVENT: 9,
+  DUPLICATES: 10,
 } as const;
 
 export type Sidebar = (typeof SIDEBAR)[keyof typeof SIDEBAR];

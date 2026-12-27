@@ -77,35 +77,30 @@ test('Escape closes the selection panel without restoring info or dedup', () => 
   }
 });
 
-test('info and dedup buttons preserve selection mode, including when their panel is already visible', async () => {
+test('the info button preserves selection mode when opening and closing the right panel', async () => {
   const start = source.indexOf('const toggleInfoPanel = () => {');
-  const end = source.indexOf('async function openDedupPanel()', start);
+  const end = source.indexOf('let dedupNavigationRequestId', start);
   const code = ts.transpile(source.slice(start, end), { target: ts.ScriptTarget.ES2022 });
-  for (const mode of ['info', 'dedup']) {
-    for (const panelVisible of [false, true]) {
-      const f = fixture();
-      f.config.rightPanel.mode = mode;
-      f.selectMode.value = true;
-      f.selectionPanelOpen.value = !panelVisible;
-      let pending;
-      const values = {
-        ...f,
-        isScanStreamingMode: ref(false),
-        isInfoPanelOpen: computed(() => !f.selectionPanelOpen.value && f.config.rightPanel.show && f.config.rightPanel.mode === 'info'),
-        isDedupPanelOpen: computed(() => !f.selectionPanelOpen.value && f.config.rightPanel.show && f.config.rightPanel.mode === 'dedup'),
-        getActivePreviewMediaRef: () => null,
-        checkUnsavedChanges(action) { pending = action(); },
-        handleSelectMode(value) { f.selectMode.value = value; f.selectionPanelOpen.value = false; },
-        openDedupPanel() { f.selectionPanelOpen.value = false; f.config.rightPanel.mode = 'dedup'; f.config.rightPanel.show = true; },
-      };
-      const buttons = new Function(...Object.keys(values), `${code}; return { toggleInfoPanel, toggleDedupPanel };`)(...Object.values(values));
-      buttons[mode === 'info' ? 'toggleInfoPanel' : 'toggleDedupPanel']();
-      await pending;
-      assert.equal(f.selectMode.value, true);
-      assert.equal(f.selectionPanelOpen.value, false);
-      assert.equal(f.config.rightPanel.show, !panelVisible);
-      assert.equal(f.config.rightPanel.mode, mode);
-    }
+  for (const panelVisible of [false, true]) {
+    const f = fixture();
+    f.selectMode.value = true;
+    f.selectionPanelOpen.value = !panelVisible;
+    let pending;
+    const values = {
+      ...f,
+      isScanStreamingMode: ref(false),
+      isInfoPanelOpen: computed(() => !f.selectionPanelOpen.value && f.config.rightPanel.show && f.config.rightPanel.mode === 'info'),
+      getActivePreviewMediaRef: () => null,
+      checkUnsavedChanges(action) { pending = action(); },
+      handleSelectMode(value) { f.selectMode.value = value; f.selectionPanelOpen.value = false; },
+    };
+    const buttons = new Function(...Object.keys(values), `${code}; return { toggleInfoPanel };`)(...Object.values(values));
+    buttons.toggleInfoPanel();
+    await pending;
+    assert.equal(f.selectMode.value, true);
+    assert.equal(f.selectionPanelOpen.value, false);
+    assert.equal(f.config.rightPanel.show, !panelVisible);
+    assert.equal(f.config.rightPanel.mode, 'info');
   }
 });
 

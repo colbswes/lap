@@ -582,9 +582,20 @@
         "modified_latest": "Modified latest"
       },
       "title": "Duplicates",
+      "choose_keep": "Choose which photo to keep",
+      "merge": "Merge",
+      "merge_hint": "Merge tags and collections. Keep the selected photo’s details and fill in anything missing.",
+      "merge_photos": "Apple Photos will ask to move {name} to Recently Deleted.",
+      "merge_trash": "{name} will move to Trash.",
+      "keep_motion": "Keep the Live Photo to preserve its motion clip.",
+      "merged": "Merged into {name}",
       "tabs": {
-        "exact": "Duplicates",
-        "similar": "Similar Images"
+        "exact": "Exact",
+        "similar": "Similar",
+        "copies": "Same photo",
+        "identical": "Identical files",
+        "copies_hint": "Matching photos, including resized copies. Review before deleting.",
+        "identical_hint": "Only byte-identical files are included in bulk removal."
       },
       "scanning": "Scanning duplicates...",
       "error_title": "Unable to scan duplicates",
@@ -632,6 +643,7 @@
       "no_removable_files": "No removable items to move to trash",
       "set_keep": "Keep",
       "removable_copies_summary": "{count} removable copies · {size}",
+      "copy_items_summary": "{count} photos · {size}",
       "similar_items_summary": "{count} similar items · {size}"
     }
   },
@@ -1491,6 +1503,17 @@
     }
   },
   "video": {
+    "controls": {
+      "play": "Play",
+      "pause": "Pause",
+      "replay": "Replay",
+      "mute": "Mute",
+      "unmute": "Unmute",
+      "volume": "Volume level",
+      "progress": "Playback progress",
+      "seek_backward": "Video rewind",
+      "seek_forward": "Video fast-forward"
+    },
     "loading": "Loading video...",
     "loading_compatible": "Preparing compatible playback...",
     "failed": "Video could not be played",

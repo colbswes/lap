@@ -1,31 +1,52 @@
 //! Automatic analysis of new items.
 //!
 //! The frontend calls `auto_analyze` whenever items may have been added (Apple
-//! Photos sync, phone import, folder sync, album index, startup). After a short
-//! settle delay this runs, in order, every per-item pipeline on whatever hasn't
-//! had it yet: thumbnails, image-search embeddings, the photo face + pet scan
-//! (which re-clusters), and the video scan. Each step is incremental, so a
-//! request with nothing new is cheap.
-use std::sync::atomic::{AtomicBool, Ordering};
+//! Photos sync, phone import, folder sync, album index, startup). Thumbnails
+//! run on their own fast worker with bounded parallelism so new imports paint
+//! right away without waiting behind AI models or face clustering. Heavy
+//! per-item analysis (image-search embeddings, the photo face + pet scan with
+//! clustering, and the video scan) runs on a separate debounced worker.
+//!
+//! Each step tracks only items it actually attempted and still failed, so items
+//! synced mid-run (e.g. during a multi-photo iPhone upload while face
+//! clustering is running) are never mistaken for stuck items and are always
+//! picked up on the follow-up pass.
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::t_raw_display::RawDisplayOptions;
-use crate::{t_ai, t_config, t_face, t_photos_source, t_sqlite, t_startup, t_utils, t_video_scan};
+use crate::{t_ai, t_cmds, t_config, t_face, t_photos_source, t_sqlite, t_startup, t_utils, t_video_scan};
 
 #[derive(Clone, Copy)]
-struct Options {
-    faces: bool,
-    cluster_epsilon: Option<f32>,
+struct ThumbOptions {
     thumbnail_size: u32,
     raw_display_options: RawDisplayOptions,
 }
 
-static PENDING: Mutex<Option<Options>> = Mutex::new(None);
-/// Per step, the items still unprocessed after its last run (they failed, e.g. an
-/// iCloud original that wouldn't download). A step only reruns when something new
-/// appears, so stuck items don't make every sync re-cluster all faces.
+#[derive(Clone, Copy)]
+struct AnalysisOptions {
+    faces: bool,
+    cluster_epsilon: Option<f32>,
+}
+
+struct Pending<T> {
+    options: T,
+    first_requested: Instant,
+    ready_at: Instant,
+}
+
+static THUMB_PENDING: Mutex<Option<Pending<ThumbOptions>>> = Mutex::new(None);
+static THUMB_RUNNING: AtomicBool = AtomicBool::new(false);
+static ANALYSIS_PENDING: Mutex<Option<Pending<AnalysisOptions>>> = Mutex::new(None);
+static ANALYSIS_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Per step, the items still unprocessed after an attempt that included them
+/// (they failed, e.g. an iCloud original that wouldn't download). A step skips
+/// these until a library switch or restart so stuck items don't slow down new
+/// imports or make every sync re-cluster all faces.
 static LEFT_OVER: Mutex<(String, [Vec<i64>; 4])> =
     Mutex::new((String::new(), [Vec::new(), Vec::new(), Vec::new(), Vec::new()]));
 const THUMBNAILS: usize = 0;
@@ -33,34 +54,130 @@ const EMBEDDINGS: usize = 1;
 const FACES: usize = 2;
 const VIDEOS: usize = 3;
 
+const THUMB_SETTLE: Duration = Duration::from_millis(300);
+const THUMB_MAX_SETTLE: Duration = Duration::from_secs(1);
+const THUMB_WORKERS: usize = 4;
+/// Lets a burst of additions (e.g. several photos sent from the phone) settle
+/// before running embeddings and full-library face clustering.
+const ANALYSIS_SETTLE: Duration = Duration::from_secs(2);
+const ANALYSIS_MAX_SETTLE: Duration = Duration::from_secs(10);
+
+const EMBED_PENDING_SQL: &str =
+    "SELECT id FROM afiles WHERE file_type IN (1, 3) AND embeds IS NULL ORDER BY id DESC";
+// Mirrors Face::get_image_files_for_faces without a rescan.
+const FACE_PENDING_SQL: &str =
+    "SELECT id FROM afiles WHERE file_type = 1 AND (has_faces IS NULL OR has_faces = 0)
+       AND width IS NOT NULL AND height IS NOT NULL";
+
 fn current_library() -> String {
     t_config::current_library_id().unwrap_or_default()
 }
 
-/// True when `pending` has an item the step hasn't already tried in the active library.
-fn has_new(step: usize, pending: &[i64]) -> bool {
-    let mut guard = LEFT_OVER.lock().unwrap();
+fn ensure_library<'a>(guard: &'a mut (String, [Vec<i64>; 4])) -> &'a mut [Vec<i64>; 4] {
     let library = current_library();
     if guard.0 != library {
         guard.0 = library;
         guard.1 = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     }
-    let left = &guard.1[step];
-    pending.iter().any(|id| !left.contains(id))
+    &mut guard.1
 }
 
-fn remember_left_over(step: usize, pending: Vec<i64>) {
+/// Returns the IDs in `pending` that the step hasn't already tried and left
+/// behind in the active library.
+fn filter_new(step: usize, pending: &[i64]) -> Vec<i64> {
     let mut guard = LEFT_OVER.lock().unwrap();
-    let library = current_library();
-    if guard.0 != library {
-        guard.0 = library;
-        guard.1 = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    }
-    guard.1[step] = pending;
+    let left: HashSet<i64> = ensure_library(&mut guard)[step].iter().copied().collect();
+    pending.iter().copied().filter(|id| !left.contains(id)).collect()
 }
-static RUNNING: AtomicBool = AtomicBool::new(false);
-/// Lets a burst of additions (e.g. several photos sent from the phone) land first.
-const SETTLE: Duration = Duration::from_secs(2);
+
+/// Updates `LEFT_OVER[step]` after a completed (non-cancelled) run that tried
+/// `attempted`. Keeps previously left-over items that are still pending plus
+/// items from `attempted` that are still pending; items that arrived during the
+/// run (in `still_pending` but neither previously left-over nor in `attempted`)
+/// are NOT recorded as left-over.
+///
+/// Returns `true` when `still_pending` contains at least one newly arrived item
+/// that still needs another pass.
+fn update_left_over(step: usize, attempted: &[i64], still_pending: &[i64]) -> bool {
+    let mut guard = LEFT_OVER.lock().unwrap();
+    let steps = ensure_library(&mut guard);
+    let (next_left, has_new_arrivals) = compute_left_over(&steps[step], attempted, still_pending);
+    steps[step] = next_left;
+    has_new_arrivals
+}
+
+fn compute_left_over(prev_left: &[i64], attempted: &[i64], still_pending: &[i64]) -> (Vec<i64>, bool) {
+    let mut tried: HashSet<i64> = prev_left.iter().copied().collect();
+    tried.extend(attempted.iter().copied());
+    let mut next_left = Vec::new();
+    let mut has_new_arrivals = false;
+    for &id in still_pending {
+        if tried.contains(&id) {
+            next_left.push(id);
+        } else {
+            has_new_arrivals = true;
+        }
+    }
+    (next_left, has_new_arrivals)
+}
+
+fn next_deadline(now: Instant, first: Instant, settle: Duration, max_settle: Duration) -> Instant {
+    (now + settle).min(first + max_settle)
+}
+
+fn queue_pending<T: Copy>(
+    slot: &Mutex<Option<Pending<T>>>,
+    options: T,
+    settle: Duration,
+    max_settle: Duration,
+) {
+    let now = Instant::now();
+    let mut guard = slot.lock().unwrap();
+    let first = guard.as_ref().map(|p| p.first_requested).unwrap_or(now);
+    let ready_at = next_deadline(now, first, settle, max_settle);
+    *guard = Some(Pending {
+        options,
+        first_requested: first,
+        ready_at,
+    });
+}
+
+fn requeue_if_idle<T: Copy>(slot: &Mutex<Option<Pending<T>>>, options: T, settle: Duration) {
+    let mut guard = slot.lock().unwrap();
+    if guard.is_none() {
+        let now = Instant::now();
+        *guard = Some(Pending {
+            options,
+            first_requested: now,
+            ready_at: now + settle,
+        });
+    }
+}
+
+fn take_ready_or_stop<T: Copy>(
+    slot: &Mutex<Option<Pending<T>>>,
+    running: &AtomicBool,
+) -> Option<T> {
+    loop {
+        let sleep_for = {
+            let mut guard = slot.lock().unwrap();
+            match guard.as_ref() {
+                None => {
+                    running.store(false, Ordering::SeqCst);
+                    return None;
+                }
+                Some(pending) => {
+                    let now = Instant::now();
+                    if now >= pending.ready_at {
+                        return guard.take().map(|p| p.options);
+                    }
+                    pending.ready_at - now
+                }
+            }
+        };
+        std::thread::sleep(sleep_for);
+    }
+}
 
 /// `faces` mirrors the face-recognition setting; `cluster_epsilon` is the
 /// threshold the People view would pass to a manual scan.
@@ -72,47 +189,57 @@ pub fn auto_analyze(
     thumbnail_size: Option<u32>,
     raw_display_options: Option<RawDisplayOptions>,
 ) {
-    let thumbnail_size = thumbnail_size.unwrap_or(512).clamp(64, 2048);
-    let raw_display_options = raw_display_options.unwrap_or_default();
-    *PENDING.lock().unwrap() = Some(Options {
-        faces,
-        cluster_epsilon,
-        thumbnail_size,
-        raw_display_options,
-    });
-    if RUNNING.swap(true, Ordering::SeqCst) {
-        return; // the running worker picks the request up on its next pass
-    }
-    std::thread::spawn(move || loop {
-        std::thread::sleep(SETTLE);
-        let next = PENDING.lock().unwrap().take();
-        let Some(options) = next else {
-            RUNNING.store(false, Ordering::SeqCst);
-            // A request can arrive between take() and store(false); keep it.
-            if PENDING.lock().unwrap().is_some() && !RUNNING.swap(true, Ordering::SeqCst) {
-                continue;
+    let thumb_options = ThumbOptions {
+        thumbnail_size: thumbnail_size.unwrap_or(512).clamp(64, 2048),
+        raw_display_options: raw_display_options.unwrap_or_default(),
+    };
+    let analysis_options = AnalysisOptions { faces, cluster_epsilon };
+
+    queue_pending(&THUMB_PENDING, thumb_options, THUMB_SETTLE, THUMB_MAX_SETTLE);
+    if !THUMB_RUNNING.swap(true, Ordering::SeqCst) {
+        let app_for_thumbs = app.clone();
+        std::thread::spawn(move || {
+            while let Some(options) = take_ready_or_stop(&THUMB_PENDING, &THUMB_RUNNING) {
+                match generate_thumbnails(&app_for_thumbs, options) {
+                    Ok(true) => requeue_if_idle(&THUMB_PENDING, options, THUMB_SETTLE),
+                    Ok(false) => {}
+                    Err(error) => eprintln!("Auto analysis: thumbnails: {error}"),
+                }
             }
-            break;
-        };
-        run(&app, options);
-    });
+        });
+    }
+
+    queue_pending(&ANALYSIS_PENDING, analysis_options, ANALYSIS_SETTLE, ANALYSIS_MAX_SETTLE);
+    if !ANALYSIS_RUNNING.swap(true, Ordering::SeqCst) {
+        std::thread::spawn(move || {
+            while let Some(options) = take_ready_or_stop(&ANALYSIS_PENDING, &ANALYSIS_RUNNING) {
+                if run_analysis(&app, options) {
+                    requeue_if_idle(&ANALYSIS_PENDING, options, ANALYSIS_SETTLE);
+                }
+            }
+        });
+    }
 }
 
-fn run(app: &AppHandle, options: Options) {
-    if let Err(error) = generate_thumbnails(app, options) {
-        eprintln!("Auto analysis: thumbnails: {error}");
+fn run_analysis(app: &AppHandle, options: AnalysisOptions) -> bool {
+    let mut saw_new_arrivals = false;
+    let library = current_library();
+    match embed_pending(app) {
+        Ok(more) => saw_new_arrivals |= more,
+        Err(error) => eprintln!("Auto analysis: embeddings: {error}"),
     }
-    if let Err(error) = embed_pending(app) {
-        eprintln!("Auto analysis: embeddings: {error}");
-    }
+    let _ = app.emit("duplicate-inputs-ready", library);
     if options.faces {
-        if let Err(error) = scan_faces(app, options.cluster_epsilon) {
-            eprintln!("Auto analysis: faces: {error}");
+        match scan_faces(app, options.cluster_epsilon) {
+            Ok(more) => saw_new_arrivals |= more,
+            Err(error) => eprintln!("Auto analysis: faces: {error}"),
         }
     }
-    if let Err(error) = scan_videos(app) {
-        eprintln!("Auto analysis: videos: {error}");
+    match scan_videos(app) {
+        Ok(more) => saw_new_arrivals |= more,
+        Err(error) => eprintln!("Auto analysis: videos: {error}"),
     }
+    saw_new_arrivals
 }
 
 struct PendingThumb {
@@ -167,54 +294,85 @@ fn pending_thumbs_on(conn: &rusqlite::Connection) -> Result<Vec<PendingThumb>, S
     Ok(rows)
 }
 
-/// Generates missing (or previously failed) thumbnails so newly imported items
-/// paint immediately and downstream embeddings can reuse the cached thumbnail.
-fn generate_thumbnails(app: &AppHandle, options: Options) -> Result<(), String> {
-    let items = pending_thumbs()?;
-    let ids: Vec<i64> = items.iter().map(|item| item.file_id).collect();
-    if !has_new(THUMBNAILS, &ids) {
-        return Ok(());
+/// Generates missing (or previously failed) thumbnails concurrently so newly
+/// imported items paint quickly and downstream embeddings can reuse the cached
+/// thumbnail. Returns `true` if new items arrived while this batch ran.
+fn generate_thumbnails(app: &AppHandle, options: ThumbOptions) -> Result<bool, String> {
+    let all_items = pending_thumbs()?;
+    let all_ids: Vec<i64> = all_items.iter().map(|item| item.file_id).collect();
+    let new_ids: HashSet<i64> = filter_new(THUMBNAILS, &all_ids).into_iter().collect();
+    if new_ids.is_empty() {
+        return Ok(false);
     }
+    let items: Vec<PendingThumb> = all_items
+        .into_iter()
+        .filter(|item| new_ids.contains(&item.file_id))
+        .collect();
+    let attempted: Vec<i64> = items.iter().map(|item| item.file_id).collect();
     let library_id = current_library();
-    let mut failed = 0usize;
-    for item in &items {
-        let had_error = item.prev_error != 0;
-        let result = t_sqlite::AThumb::get_or_create_thumb(
-            item.file_id,
-            &item.path,
-            item.file_type,
-            item.orientation,
-            options.thumbnail_size,
-            options.raw_display_options,
-            had_error,
-            item.duration,
-            None,
-            false,
-        );
-        match result {
-            Ok(Some(thumb)) if thumb.error_code == 0 => {
-                if item.album_id > 0 {
-                    let _ = app.emit(
-                        "thumbnail_ready",
-                        serde_json::json!({
-                            "library_id": library_id,
-                            "album_id": item.album_id,
-                            "file_ids": [item.file_id],
-                            "invalidate": had_error,
-                            "metadata_changed": false,
-                        }),
-                    );
+    let next_index = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
+    let workers = THUMB_WORKERS.min(items.len()).max(1);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let items = &items;
+            let library_id = &library_id;
+            let next_index = &next_index;
+            let failed = &failed;
+            scope.spawn(move || loop {
+                let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(idx) else { break };
+                let had_error = item.prev_error != 0;
+                let result = t_cmds::with_current_library(library_id, || {
+                    t_sqlite::AThumb::get_or_create_thumb(
+                        item.file_id,
+                        &item.path,
+                        item.file_type,
+                        item.orientation,
+                        options.thumbnail_size,
+                        options.raw_display_options,
+                        had_error,
+                        item.duration,
+                        None,
+                        false,
+                    )
+                });
+                match result {
+                    Ok(Some(thumb)) if thumb.error_code == 0 => {
+                        if item.album_id > 0 {
+                            let _ = app.emit(
+                                "thumbnail_ready",
+                                serde_json::json!({
+                                    "library_id": library_id,
+                                    "album_id": item.album_id,
+                                    "file_ids": [item.file_id],
+                                    "invalidate": had_error,
+                                    "metadata_changed": false,
+                                }),
+                            );
+                        }
+                    }
+                    _ => {
+                        failed.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
-            }
-            _ => failed += 1,
+            });
         }
-    }
+    });
+
+    let failed = failed.load(Ordering::Relaxed);
     if failed > 0 {
         eprintln!("Auto analysis: {failed} of {} thumbnails failed", items.len());
     }
+    if current_library() != library_id {
+        return Ok(false);
+    }
+    if failed < items.len() {
+        let _ = app.emit("duplicate-inputs-ready", library_id);
+    }
     let remaining: Vec<i64> = pending_thumbs()?.into_iter().map(|item| item.file_id).collect();
-    remember_left_over(THUMBNAILS, remaining);
-    Ok(())
+    Ok(update_left_over(THUMBNAILS, &attempted, &remaining))
 }
 
 fn pending_ids(sql: &str) -> Result<Vec<i64>, String> {
@@ -229,16 +387,19 @@ fn pending_ids(sql: &str) -> Result<Vec<i64>, String> {
 }
 
 /// Image-search / smart-tag embeddings for images that don't have one.
-fn embed_pending(app: &AppHandle) -> Result<(), String> {
-    const SQL: &str = "SELECT id FROM afiles WHERE file_type IN (1, 3) AND embeds IS NULL ORDER BY id DESC";
-    let ids = pending_ids(SQL)?;
-    if !has_new(EMBEDDINGS, &ids) {
-        return Ok(());
+fn embed_pending(app: &AppHandle) -> Result<bool, String> {
+    let ids = filter_new(EMBEDDINGS, &pending_ids(EMBED_PENDING_SQL)?);
+    if ids.is_empty() {
+        return Ok(false);
     }
+    let library_id = current_library();
     t_startup::ensure_ai(app, None)?;
     let state = app.state::<t_ai::AiState>();
     let mut failed = 0;
     for id in &ids {
+        if current_library() != library_id {
+            return Ok(false);
+        }
         if t_sqlite::AFile::generate_embedding(&state, *id).is_err() {
             failed += 1;
         }
@@ -246,23 +407,29 @@ fn embed_pending(app: &AppHandle) -> Result<(), String> {
     if failed > 0 {
         eprintln!("Auto analysis: {failed} of {} embeddings failed", ids.len());
     }
-    remember_left_over(EMBEDDINGS, pending_ids(SQL)?);
-    Ok(())
+    if current_library() != library_id {
+        return Ok(false);
+    }
+    Ok(update_left_over(EMBEDDINGS, &ids, &pending_ids(EMBED_PENDING_SQL)?))
 }
 
 /// Same incremental scan as People → Index faces (faces and pets, then clustering).
-fn scan_faces(app: &AppHandle, cluster_epsilon: Option<f32>) -> Result<(), String> {
-    // Mirrors Face::get_image_files_for_faces without a rescan.
-    const SQL: &str = "SELECT id FROM afiles WHERE file_type = 1 AND (has_faces IS NULL OR has_faces = 0)
-                         AND width IS NOT NULL AND height IS NOT NULL";
-    if !has_new(FACES, &pending_ids(SQL)?) {
-        return Ok(());
-    }
+fn scan_faces(app: &AppHandle, cluster_epsilon: Option<f32>) -> Result<bool, String> {
     let status = app.state::<t_face::FaceIndexingStatus>().inner().clone();
+    // If a manual face scan is already running, wait for it before checking what's left.
+    while status.0.lock().map(|running| *running).unwrap_or(false) {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let attempted = pending_ids(FACE_PENDING_SQL)?;
+    if filter_new(FACES, &attempted).is_empty() {
+        return Ok(false);
+    }
+    let library_id = current_library();
+    let cancel_token = app.state::<t_face::FaceIndexCancellation>().inner().clone();
     t_face::run_face_indexing(
         app.clone(),
         app.state::<t_face::FaceState>().inner().clone(),
-        app.state::<t_face::FaceIndexCancellation>().inner().clone(),
+        cancel_token.clone(),
         status.clone(),
         app.state::<t_face::FaceIndexProgressState>().inner().clone(),
         cluster_epsilon,
@@ -273,23 +440,31 @@ fn scan_faces(app: &AppHandle, cluster_epsilon: Option<f32>) -> Result<(), Strin
         std::thread::sleep(Duration::from_secs(1));
     }
     let _ = app.emit("persons-changed", serde_json::json!({ "source": "auto-analyze" }));
-    remember_left_over(FACES, pending_ids(SQL)?);
-    Ok(())
+    if cancel_token.0.lock().map(|cancelled| *cancelled).unwrap_or(false) || current_library() != library_id {
+        return Ok(false);
+    }
+    Ok(update_left_over(FACES, &attempted, &pending_ids(FACE_PENDING_SQL)?))
 }
 
-fn scan_videos(app: &AppHandle) -> Result<(), String> {
-    let pending = t_video_scan::pending_ids()?;
-    if !has_new(VIDEOS, &pending) {
-        return Ok(());
-    }
+fn scan_videos(app: &AppHandle) -> Result<bool, String> {
     let state = app.state::<t_video_scan::VideoScanState>().inner().clone();
+    while t_video_scan::status(&state).0 {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let attempted = t_video_scan::pending_ids()?;
+    if filter_new(VIDEOS, &attempted).is_empty() {
+        return Ok(false);
+    }
+    let library_id = current_library();
     t_video_scan::start(app.clone(), state.clone())?;
     while t_video_scan::status(&state).0 {
         std::thread::sleep(Duration::from_secs(1));
     }
     let _ = app.emit("persons-changed", serde_json::json!({ "source": "auto-analyze" }));
-    remember_left_over(VIDEOS, t_video_scan::pending_ids()?);
-    Ok(())
+    if t_video_scan::was_cancelled(&state) || current_library() != library_id {
+        return Ok(false);
+    }
+    Ok(update_left_over(VIDEOS, &attempted, &t_video_scan::pending_ids()?))
 }
 
 #[cfg(test)]
@@ -298,14 +473,60 @@ mod tests {
 
     #[test]
     fn reruns_a_step_only_for_items_it_has_not_tried() {
-        remember_left_over(VIDEOS, vec![1, 2]);
-        assert!(!has_new(VIDEOS, &[]));
-        assert!(!has_new(VIDEOS, &[2, 1]));
-        assert!(has_new(VIDEOS, &[1, 3]));
-        assert!(has_new(FACES, &[5]));
-        remember_left_over(THUMBNAILS, vec![10]);
-        assert!(!has_new(THUMBNAILS, &[10]));
-        assert!(has_new(THUMBNAILS, &[10, 11]));
+        update_left_over(VIDEOS, &[1, 2], &[1, 2]);
+        assert!(filter_new(VIDEOS, &[]).is_empty());
+        assert!(filter_new(VIDEOS, &[2, 1]).is_empty());
+        assert_eq!(filter_new(VIDEOS, &[1, 3]), vec![3]);
+        assert_eq!(filter_new(FACES, &[5]), vec![5]);
+        update_left_over(THUMBNAILS, &[10], &[10]);
+        assert!(filter_new(THUMBNAILS, &[10]).is_empty());
+        assert_eq!(filter_new(THUMBNAILS, &[10, 11]), vec![11]);
+    }
+
+    #[test]
+    fn items_arriving_mid_scan_are_not_marked_as_left_over() {
+        // Batch 1 tries items 1..=5; item 2 fails, and items 6..=40 arrive while the
+        // scan is running. Only item 2 should be remembered as stuck, and all 35 new
+        // arrivals must trigger a follow-up pass.
+        let attempted: Vec<i64> = (1..=5).collect();
+        let mut still_pending: Vec<i64> = vec![2];
+        still_pending.extend(6..=40);
+
+        let (left_over, has_new_arrivals) = compute_left_over(&[], &attempted, &still_pending);
+        assert_eq!(left_over, vec![2]);
+        assert!(has_new_arrivals);
+
+        // On pass 2, previously stuck item 2 stays remembered, while items 6..=40 are
+        // processed and nothing new arrives.
+        let (left_over_after, has_more) = compute_left_over(&left_over, &(6..=40).collect::<Vec<_>>(), &[2]);
+        assert_eq!(left_over_after, vec![2]);
+        assert!(!has_more);
+
+        // Once item 2 is resolved or deleted, it is pruned from left_over.
+        let (cleared, has_more) = compute_left_over(&left_over_after, &[], &[]);
+        assert!(cleared.is_empty());
+        assert!(!has_more);
+    }
+
+    #[test]
+    fn settle_deadline_debounces_up_to_cap() {
+        let start = Instant::now();
+        let d1 = next_deadline(start, start, Duration::from_secs(2), Duration::from_secs(10));
+        assert_eq!(d1, start + Duration::from_secs(2));
+        let d2 = next_deadline(
+            start + Duration::from_secs(1),
+            start,
+            Duration::from_secs(2),
+            Duration::from_secs(10),
+        );
+        assert_eq!(d2, start + Duration::from_secs(3));
+        let d_capped = next_deadline(
+            start + Duration::from_secs(9),
+            start,
+            Duration::from_secs(2),
+            Duration::from_secs(10),
+        );
+        assert_eq!(d_capped, start + Duration::from_secs(10));
     }
 
     #[test]

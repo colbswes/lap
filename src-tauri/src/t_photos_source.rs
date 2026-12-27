@@ -52,7 +52,7 @@ pub struct SourceRef {
     pub modified: i64,
 }
 
-fn lookup_in(conn: &Connection, path: &str) -> rusqlite::Result<Option<SourceRef>> {
+pub(crate) fn lookup_in(conn: &Connection, path: &str) -> rusqlite::Result<Option<SourceRef>> {
     let path = Path::new(path);
     let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
         return Ok(None);
@@ -748,7 +748,7 @@ fn list_assets(ids: Option<&[String]>, everything: bool, details: bool) -> Resul
     serde_json::from_str(&native::list(&request.to_string())?).map_err(|e| e.to_string())
 }
 
-fn list_by_ids(ids: &[String], details: bool) -> Result<Vec<PhotosAsset>, String> {
+pub(crate) fn list_by_ids(ids: &[String], details: bool) -> Result<Vec<PhotosAsset>, String> {
     let mut assets = Vec::with_capacity(ids.len());
     for chunk in ids.chunks(500) {
         assets.extend(list_assets(Some(chunk), true, details)?.assets);

@@ -394,6 +394,10 @@ pub fn status(state: &VideoScanState) -> (bool, Option<VideoScanProgress>) {
     (running, running.then(|| state.progress.lock().unwrap().clone()))
 }
 
+pub(crate) fn was_cancelled(state: &VideoScanState) -> bool {
+    state.cancel.load(Ordering::SeqCst)
+}
+
 async fn run(app: &AppHandle, state: &VideoScanState) -> Result<(), String> {
     let app_for_models = app.clone();
     tauri::async_runtime::spawn_blocking(move || t_startup::ensure_ai(&app_for_models, None))

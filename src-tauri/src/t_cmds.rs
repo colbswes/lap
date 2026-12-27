@@ -3587,7 +3587,7 @@ fn has_other_media_owner(sidecar: &Path) -> bool {
     })
 }
 
-fn delete_unowned_aae<'a>(
+pub(crate) fn delete_unowned_aae<'a>(
     removed: impl IntoIterator<Item = &'a str>,
     protected: &[PathBuf],
     permanently: bool,

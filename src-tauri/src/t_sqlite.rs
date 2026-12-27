@@ -3865,6 +3865,12 @@ impl AFile {
 
         let mut conn = open_conn()?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let deleted = Self::batch_delete_on(&tx, ids)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(deleted)
+    }
+
+    pub(crate) fn batch_delete_on(tx: &rusqlite::Transaction<'_>, ids: &[i64]) -> Result<usize, String> {
         let mut deleted = 0;
         {
             let mut thumb_stmt = tx
@@ -3883,7 +3889,6 @@ impl AFile {
                 deleted += file_stmt.execute(params![id]).map_err(|e| e.to_string())?;
             }
         }
-        tx.commit().map_err(|e| e.to_string())?;
         Ok(deleted)
     }
 

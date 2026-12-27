@@ -74,11 +74,15 @@ fn resolve_scope(
     } else {
         t_dedup::get_files_by_query(params.as_ref().ok_or("Query required")?)
     }?;
-    let companions = files.iter().filter_map(|file| {
-        let subtype = file.media_subtype.as_deref();
-        (subtype == Some("live_photo") || (group_raw_pairs && subtype == Some("raw_jpeg_pair")))
-            .then_some(file.live_photo_video_id).flatten()
-    }).collect::<HashSet<_>>();
+    let companions = files
+        .iter()
+        .filter_map(|file| {
+            let subtype = file.media_subtype.as_deref();
+            (subtype == Some("live_photo") || (group_raw_pairs && subtype == Some("raw_jpeg_pair")))
+                .then_some(file.live_photo_video_id)
+                .flatten()
+        })
+        .collect::<HashSet<_>>();
     files.retain(|file| file.id.is_none_or(|id| !companions.contains(&id)));
     Ok(files)
 }
@@ -123,12 +127,13 @@ fn load_vectors(conn: &Connection, files: Vec<AFile>) -> Result<Vec<VectorFile>,
     Ok(filter_dominant_dimension(vectors))
 }
 
+// Keep one representative eligible, so a resized third copy still matches.
 fn exact_duplicate_file_ids(conn: &Connection) -> Result<HashSet<i64>, String> {
     let mut stmt = conn
         .prepare(
             "SELECT DISTINCT i.file_id
              FROM duplicate_group_items i
-             WHERE (SELECT COUNT(*) FROM duplicate_group_items WHERE group_id = i.group_id) > 1",
+             WHERE i.is_keep = 0 AND (SELECT COUNT(*) FROM duplicate_group_items WHERE group_id = i.group_id) > 1",
         )
         .map_err(|e| e.to_string())?;
     stmt.query_map([], |row| row.get::<_, i64>(0))
@@ -286,6 +291,53 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
+// Embeddings also match different frames of a burst. Require the same framing
+// and nearly identical downsampled colors before calling it the same photo.
+const EXACT_SCORE: f32 = 0.98;
+const PREVIEW_SIDE: u32 = 128;
+const MAX_RGB_RMS: u64 = 5;
+
+struct Preview {
+    aspect: f32,
+    pixels: Vec<u8>,
+}
+
+fn preview(id: i64) -> Option<Preview> {
+    let thumb = crate::t_sqlite::AThumb::fetch(id).ok()??;
+    decode_preview(&thumb.thumb_data?)
+}
+
+fn decode_preview(bytes: &[u8]) -> Option<Preview> {
+    let image = image::load_from_memory(bytes).ok()?;
+    Some(Preview {
+        aspect: image.width() as f32 / image.height() as f32,
+        pixels: image
+            .resize_exact(
+                PREVIEW_SIDE,
+                PREVIEW_SIDE,
+                image::imageops::FilterType::Triangle,
+            )
+            .into_rgb8()
+            .into_raw(),
+    })
+}
+
+fn same_photo(score: f32, left: Option<&Preview>, right: Option<&Preview>) -> bool {
+    let (Some(a), Some(b)) = (left, right) else {
+        return false;
+    };
+    score >= EXACT_SCORE
+        && (a.aspect / b.aspect - 1.0).abs() <= 0.01
+        // Squared error penalizes localized movement that a whole-image
+        // mean absolute difference can hide in an otherwise static scene.
+        && a.pixels
+            .iter()
+            .zip(&b.pixels)
+            .map(|(x, y)| u64::from(x.abs_diff(*y)).pow(2))
+            .sum::<u64>()
+            <= MAX_RGB_RMS.pow(2) * a.pixels.len() as u64
+}
+
 fn scan(
     app: &tauri::AppHandle,
     status: &Arc<Mutex<SimilarScanStatus>>,
@@ -300,7 +352,10 @@ fn scan(
     keep_rules: Option<t_dedup::KeepRules>,
 ) -> Result<(), String> {
     let mut conn = get_db_conn()?;
-    let vectors = load_vectors(&conn, resolve_scope(params, collection_id, file_ids, group_raw_pairs)?)?;
+    let vectors = load_vectors(
+        &conn,
+        resolve_scope(params, collection_id, file_ids, group_raw_pairs)?,
+    )?;
     {
         let mut s = status.lock().unwrap();
         s.total = vectors.len() as u64;
@@ -343,44 +398,25 @@ fn scan(
         }
     }
 
-    // Merge only fully connected sets: a weak A-B-C chain cannot create one group.
-    let mut clusters: Vec<Vec<usize>> = (0..vectors.len()).map(|i| vec![i]).collect();
-    let mut cluster_for: Vec<usize> = (0..vectors.len()).collect();
-    let mut edges: Vec<_> = pair_scores
-        .iter()
-        .map(|(&(a, b), &score)| (a, b, score))
-        .collect();
-    edges.sort_by(|a, b| b.2.total_cmp(&a.2));
-    for (a, b, _) in edges {
-        let ai = cluster_for[a];
-        let bi = cluster_for[b];
-        if ai == bi {
+    let mut previews = HashMap::new();
+    let mut exact = HashSet::new();
+    for (&(a, b), &score) in &pair_scores {
+        if score < EXACT_SCORE {
             continue;
         }
-        if clusters[ai].len() + clusters[bi].len() > MAX_GROUP_SIZE {
-            continue;
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(());
         }
-        if clusters[ai].iter().all(|&x| {
-            clusters[bi].iter().all(|&y| {
-                pair_scores
-                    .get(&(x.min(y), x.max(y)))
-                    .copied()
-                    .unwrap_or(0.0)
-                    >= similarity_threshold
-            })
-        }) {
-            let (target, source) = if clusters[ai].len() >= clusters[bi].len() {
-                (ai, bi)
-            } else {
-                (bi, ai)
-            };
-            let members = std::mem::take(&mut clusters[source]);
-            for member in members {
-                cluster_for[member] = target;
-                clusters[target].push(member);
-            }
+        for index in [a, b] {
+            previews
+                .entry(index)
+                .or_insert_with(|| preview(vectors[index].id));
+        }
+        if same_photo(score, previews[&a].as_ref(), previews[&b].as_ref()) {
+            exact.insert((a, b));
         }
     }
+    let clusters = group_matches(vectors.len(), &pair_scores, &exact, similarity_threshold);
     if cancel.load(Ordering::SeqCst) {
         return Ok(());
     }
@@ -396,13 +432,20 @@ fn scan(
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM similarity_scans", [])
         .map_err(|e| e.to_string())?;
-    tx.execute(
-        "INSERT INTO similarity_scans(scope_key,source_version,status,file_count,group_count,created_at,completed_at) VALUES(?1,?2,'finished',?3,?4,?5,?5)",
-        params![scope_key, source_version, vectors.len() as i64, groups.len() as i64, now],
-    )
-    .map_err(|e| e.to_string())?;
-    let scan_id = tx.last_insert_rowid();
+    // Keep visually identical copies in the review workflow. Bulk deletion
+    // reads only the separate byte-hash tables.
+    let exact_key = format!("{scope_key}|exact");
+    let mut scans = [0; 2];
+    for (kind, key) in [scope_key, exact_key.as_str()].into_iter().enumerate() {
+        tx.execute(
+            "INSERT INTO similarity_scans(scope_key,source_version,status,file_count,group_count,created_at,completed_at) VALUES(?1,?2,'finished',?3,0,?4,?4)",
+            params![key, source_version, vectors.len() as i64, now],
+        ).map_err(|e| e.to_string())?;
+        scans[kind] = tx.last_insert_rowid();
+    }
     for group in &groups {
+        let (a, b) = (group[0], group[1]);
+        let scan_id = scans[exact.contains(&(a.min(b), a.max(b))) as usize];
         let member_scores: Vec<(usize, f32)> = group
             .iter()
             .map(|&i| {
@@ -450,7 +493,10 @@ fn scan(
             .map_err(|e| e.to_string())?;
         }
     }
+    tx.execute("UPDATE similarity_scans SET group_count = (SELECT COUNT(*) FROM similarity_groups WHERE scan_id = similarity_scans.id)", [])
+        .map_err(|e| e.to_string())?;
     if let Some(rules) = keep_rules {
+        t_dedup::apply_keep_rules(&tx, Some(&exact_key), rules.clone(), group_raw_pairs)?;
         t_dedup::apply_keep_rules(&tx, Some(scope_key), rules, group_raw_pairs)?;
     }
     tx.commit().map_err(|e| e.to_string())?;
@@ -532,7 +578,11 @@ pub fn get_overview(scope_key: &str, group_raw_pairs: bool) -> Result<serde_json
     }))
 }
 
-pub fn get_group(group_id: i64, scope_key: &str, group_raw_pairs: bool) -> Result<serde_json::Value, String> {
+pub fn get_group(
+    group_id: i64,
+    scope_key: &str,
+    group_raw_pairs: bool,
+) -> Result<serde_json::Value, String> {
     let conn = get_db_conn()?;
     let exists: bool = conn
         .query_row(
@@ -553,14 +603,29 @@ pub fn get_group(group_id: i64, scope_key: &str, group_raw_pairs: bool) -> Resul
              ORDER BY is_keep DESC, score DESC, file_id ASC",
         )
         .map_err(|e| e.to_string())?;
-    let rows = stmt.query_map(params![group_id], |row| {
-        Ok((row.get::<_, i64>(0)?, row.get::<_, f32>(1)?, row.get::<_, i64>(2)?, row.get::<_, bool>(3)?))
-    }).map_err(|error| error.to_string())?.collect::<Result<Vec<_>, _>>()
+    let rows = stmt
+        .query_map(params![group_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, f32>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
-    let ids = rows.iter().filter(|row| row.2 == 0).map(|row| row.0).collect::<Vec<_>>();
+    let ids = rows
+        .iter()
+        .filter(|row| row.2 == 0)
+        .map(|row| row.0)
+        .collect::<Vec<_>>();
     let candidates = t_dedup::similar_delete_candidates(&conn, group_id, &ids, group_raw_pairs)?;
-    let deletable = t_dedup::safe_dedup_delete_candidates(&conn, candidates, group_raw_pairs, true)?
-        .into_iter().map(|file| file.file_id).collect::<HashSet<_>>();
+    let deletable =
+        t_dedup::safe_dedup_delete_candidates(&conn, candidates, group_raw_pairs, true)?
+            .into_iter()
+            .map(|file| file.file_id)
+            .collect::<HashSet<_>>();
     let items = rows.into_iter().map(|(file_id, score, is_keep, is_live_photo_companion)| {
         Ok(serde_json::json!({
             "file_id": file_id, "score": score, "is_keep": is_keep,
@@ -610,4 +675,130 @@ pub fn has_scan(scope_key: &str) -> Result<bool, String> {
         |row| row.get(0),
     )
     .map_err(|e| e.to_string())
+}
+
+fn group_matches(
+    count: usize,
+    pair_scores: &HashMap<(usize, usize), f32>,
+    exact: &HashSet<(usize, usize)>,
+    similarity_threshold: f32,
+) -> Vec<Vec<usize>> {
+    // Merge only fully connected sets: a weak A-B-C chain cannot create one group.
+    let mut clusters: Vec<Vec<usize>> = (0..count).map(|i| vec![i]).collect();
+    let mut cluster_for: Vec<usize> = (0..count).collect();
+    let mut edges: Vec<_> = pair_scores
+        .iter()
+        .map(|(&(a, b), &score)| (a, b, score))
+        .collect();
+    // Settle exact sets first. A related frame must never dilute a copy set.
+    edges.sort_by(|a, b| {
+        exact
+            .contains(&(b.0, b.1))
+            .cmp(&exact.contains(&(a.0, a.1)))
+            .then_with(|| b.2.total_cmp(&a.2))
+    });
+    for (a, b, _) in edges {
+        let is_exact = exact.contains(&(a, b));
+        let ai = cluster_for[a];
+        let bi = cluster_for[b];
+        if ai == bi {
+            continue;
+        }
+        if !is_exact
+            && [ai, bi].iter().any(|&i| {
+                let members = &clusters[i];
+                members.len() > 1
+                    && exact.contains(&(members[0].min(members[1]), members[0].max(members[1])))
+            })
+        {
+            continue;
+        }
+        if clusters[ai].len() + clusters[bi].len() > MAX_GROUP_SIZE {
+            continue;
+        }
+        if clusters[ai].iter().all(|&x| {
+            clusters[bi].iter().all(|&y| {
+                let key = (x.min(y), x.max(y));
+                exact.contains(&key) == is_exact
+                    && pair_scores.get(&key).copied().unwrap_or(0.0) >= similarity_threshold
+            })
+        }) {
+            let (target, source) = if clusters[ai].len() >= clusters[bi].len() {
+                (ai, bi)
+            } else {
+                (bi, ai)
+            };
+            let members = std::mem::take(&mut clusters[source]);
+            for member in members {
+                cluster_for[member] = target;
+                clusters[target].push(member);
+            }
+        }
+    }
+    clusters
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_require_matching_pixels_and_framing() {
+        let a = Preview {
+            aspect: 1600.0 / 1200.0,
+            pixels: vec![100; 3072],
+        };
+        let mut b = Preview {
+            aspect: 604.0 / 453.0,
+            pixels: vec![102; 3072],
+        };
+        assert!(same_photo(0.9866, Some(&a), Some(&b)));
+        assert!(!same_photo(0.939, Some(&a), Some(&b)));
+        assert!(!same_photo(0.99, Some(&a), None));
+        b.aspect = 1.0;
+        assert!(!same_photo(0.99, Some(&a), Some(&b)));
+        b.aspect = a.aspect;
+        b.pixels.fill(140);
+        assert!(!same_photo(0.99, Some(&a), Some(&b)));
+    }
+
+    #[test]
+    fn localized_motion_outweighs_small_compression_differences() {
+        let original = Preview {
+            aspect: 4.0 / 3.0,
+            pixels: vec![100; 128 * 128 * 3],
+        };
+        let mut frame = Preview {
+            aspect: original.aspect,
+            pixels: vec![102; original.pixels.len()],
+        };
+        assert!(same_photo(0.981, Some(&original), Some(&frame)));
+        // The mean difference stays below 3, but a small region has moved.
+        frame.pixels[..900].fill(145);
+        assert!(!same_photo(0.982, Some(&original), Some(&frame)));
+    }
+
+    #[test]
+    fn keep_one_candidate_for_resized_copies() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE duplicate_group_items(group_id INTEGER,file_id INTEGER,is_keep INTEGER);
+            INSERT INTO duplicate_group_items VALUES (1,1,1),(1,2,0),(2,3,0);",
+        )
+        .unwrap();
+        assert_eq!(exact_duplicate_file_ids(&conn).unwrap(), HashSet::from([2]));
+    }
+
+    #[test]
+    fn related_frames_do_not_absorb_copies() {
+        let scores = HashMap::from([
+            ((0, 1), 0.9866),
+            ((1, 2), 0.99),
+            ((0, 2), 0.94),
+            ((2, 3), 0.939),
+        ]);
+        let groups = group_matches(4, &scores, &HashSet::from([(0, 1)]), 0.93);
+        assert_eq!(groups[0], [0, 1]);
+        assert_eq!(groups[2], [2, 3]);
+    }
 }

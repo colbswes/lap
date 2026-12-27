@@ -2163,6 +2163,10 @@ export async function dedupGetGroupItems(groupId) {
   });
 }
 
+export function dedupMergePair(request) {
+  return invoke('dedup_merge_pair', { request });
+}
+
 // Delete explicitly selected duplicates or every removable duplicate.
 export async function dedupDelete({
   groupIds = null,

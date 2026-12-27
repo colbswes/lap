@@ -103,7 +103,7 @@
             v-if="leftPanelMounted || libraryEmpty"
             class="absolute inset-y-0 left-16 pt-10 px-1 border-l border-base-content/5 flex flex-col overflow-hidden transition-[transform,opacity] duration-200 ease-in-out"
             :class="leftPanelVisualExpanded ? 'translate-x-0 opacity-100' : '-translate-x-full opacity-0 pointer-events-none'"
-            :style="{ width: `calc(${Number(config.leftPanel.width || 260) / 16}rem - 4rem)` }"
+            :style="{ width: `calc(${leftPanelWidth} - 4rem)` }"
           >
             <!-- Component panel (flex-1 to fill remaining space) -->
             <div
@@ -111,7 +111,8 @@
               :class="libConfig.activePane === 'collection' ? 'sidebar-pane-inactive' : ''"
               @mousedown.capture="activateMainPanel"
             >
-              <component v-if="databaseCorrupted === false" ref="panelRef" 
+              <div v-if="config.main.sidebarIndex === SIDEBAR.DUPLICATES" ref="duplicateTarget" class="h-full" />
+              <component v-else-if="databaseCorrupted === false" ref="panelRef"
                 :key="libraryVersion"
                 :is="activeSidebarButton.component"
                 :titlebar="activeSidebarButton.text"
@@ -161,7 +162,7 @@
           <h2 class="text-lg font-medium">{{ $t('library.database_corrupted') }}</h2>
           <p class="text-sm text-base-content/60">{{ $t('library.database_corrupted_hint') }}</p>
         </div>
-        <Content v-else-if="databaseCorrupted === false" ref="contentRef" :key="libraryVersion" :titlebar="activeSidebarButton.text" :libraryEmpty="libraryEmpty" @startup-ready="finishStartup"/>
+        <Content v-else-if="databaseCorrupted === false" ref="contentRef" :duplicate-target="duplicateTarget" :key="libraryVersion" :titlebar="activeSidebarButton.text" :libraryEmpty="libraryEmpty" @startup-ready="finishStartup"/>
       </div>
     </div>
 
@@ -239,6 +240,7 @@ import {
   IconSettings,
   IconDot,
   IconPhotoAll,
+  IconSimilar,
   IconArrowDown,
   IconCalendarDay,
   IconFolders,
@@ -420,6 +422,7 @@ const {
 // buttons
 const buttons = computed(() =>  [
   { index: SIDEBAR.LIBRARY, icon: IconPhotoAll, component: Library, text: localeMsg.value.sidebar.library },
+  { index: SIDEBAR.DUPLICATES, order: 1.5, icon: IconSimilar, component: null, text: localeMsg.value.info_panel.dedup.title },
   { index: SIDEBAR.ALBUM, icon: IconFolders, component: AlbumList, text: localeMsg.value.sidebar.album, props: { selectionSource: 'album' } },
   { index: SIDEBAR.SMART_ALBUM, icon: IconFolderCog, component: SmartAlbumList, text: localeMsg.value.album.smart_album_list, props: { initialDraft: pendingSmartAlbumDraft.value } },
   { index: SIDEBAR.SEARCH, icon: IconSearch, component: ImageSearch, text: localeMsg.value.sidebar.search },
@@ -435,8 +438,9 @@ const activeSidebarButton = computed(() =>
   buttons.value.find(item => item.index === config.main.sidebarIndex) || buttons.value[SIDEBAR.LIBRARY]
 );
 
+const duplicateTarget = ref<HTMLElement | null>(null);
 const leftPanelWidth = computed(() =>
-  `${(Number(config.leftPanel.width || 260) / 16).toFixed(2)}rem`
+  `${Math.max(config.main.sidebarIndex === SIDEBAR.DUPLICATES ? 24 : 0, Number(config.leftPanel.width || 260) / 16)}rem`
 );
 
 const visibleButtons = computed(() =>
@@ -576,7 +580,7 @@ onMounted(async () => {
   });
   // New items from folder syncs or album indexing get every analysis automatically;
   // Apple Photos additions request it from syncApplePhotos. Startup catches up on backlog.
-  for (const eventName of ['library-folder-sync-finished', 'index_finished']) {
+  for (const eventName of ['library-folder-sync-finished', 'index_finished', 'import-files-added']) {
     unlistenAutoAnalyze.push(await listen(eventName, () => requestAutoAnalyze()));
   }
   requestAutoAnalyze();
@@ -833,6 +837,7 @@ const collectionTrayStyle = computed(() => {
 });
 
 const showBottomCollectionTray = computed(() =>
+  config.main.sidebarIndex !== SIDEBAR.DUPLICATES &&
   showPanel.value &&
   !libraryEmpty.value
 );

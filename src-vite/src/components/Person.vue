@@ -1275,7 +1275,10 @@ useLibraryChangeRefresh(
 let unlistenPersonsChanged: (() => void) | null = null;
 let personsChangedDisposed = false;
 onMounted(async () => {
-  const stop = await listen(PERSONS_CHANGED_EVENT, () => void loadPersons(true, true));
+  const stop = await listen(PERSONS_CHANGED_EVENT, () => {
+    void loadPersons(true, true);
+    void checkFaceStats();
+  });
   if (personsChangedDisposed) stop();
   else unlistenPersonsChanged = stop;
 });

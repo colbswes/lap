@@ -307,7 +307,7 @@ import { config, libConfig } from '@/common/config';
 import { isWin, isMac, isLinux, extractFileName, getAssetSrc, getFolderName, getFullPath, getMediaItemSize, getPreviewUrl, getSlideShowInterval, getThumbnailDataUrl, isPreviewOnlyDocument, isWithinRootPath, normalizePathForCompare, shouldUseBackendPreview, SCALE_VALUES } from '@/common/utils';
 import { matchesShortcut, ShortcutActionId, ShortcutPlatform, VIEW_BACKGROUND_SHORTCUTS } from '@/common/shortcuts';
 import { createMetadataSyncTracker, getMatchingPaneFileInfo } from '@/common/metadataSync';
-import { handleVideoPlaybackShortcut, handleVideoEscapeShortcut } from '@/common/video';
+import { handleVideoPlaybackShortcut, handleVideoEscapeShortcut, handleVideoSeekShortcut } from '@/common/video';
 import {
   batchDeleteFiles,
   getFileCollections,
@@ -1075,6 +1075,8 @@ async function openViewerContextMenu(event: MouseEvent) {
 function handleVideoSpaceKeyDown(event: KeyboardEvent) {
   if (uiStore.inputStack.length > 0 || getFileInfoByPane(getActivePane())?.file_type !== 2) return;
   handleVideoEscapeShortcut(event, shortcutPlatform, () => closeWindow());
+  if (event.defaultPrevented) return;
+  handleVideoSeekShortcut(event, shortcutPlatform, direction => getViewerRef(getActivePane())?.seekByStep?.(direction));
   if (event.defaultPrevented) return;
   handleVideoPlaybackShortcut(event, shortcutPlatform, () => getViewerRef(getActivePane())?.togglePlay?.());
 }

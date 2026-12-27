@@ -27,6 +27,7 @@ mod t_cmds;
 mod t_common;
 mod t_config;
 mod t_dedup;
+mod t_duplicate_merge;
 mod t_drag;
 mod t_embedded_jpeg;
 mod t_face;
@@ -93,7 +94,6 @@ async fn main() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(startup)
         .manage(t_video::VideoManager::default())
         .manage(t_ai::AiState(std::sync::Mutex::new(t_ai::AiEngine::new())))
@@ -486,6 +486,7 @@ async fn main() {
             t_cmds::dedup_set_keep,
             t_cmds::dedup_get_group_items,
             t_cmds::dedup_delete,
+            t_duplicate_merge::dedup_merge_pair,
             t_cmds::similar_start_scan,
             t_cmds::similar_get_scan_status,
             t_cmds::similar_cancel_scan,

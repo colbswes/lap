@@ -65,7 +65,6 @@
     "aptabase:allow-track-event",
     "shell:default",
     "fs:default",
-    "fs:scope",
-    "updater:default"
+    "fs:scope"
   ]
 }

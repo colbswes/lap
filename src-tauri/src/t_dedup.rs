@@ -1061,7 +1061,7 @@ fn get_group_items(
     Ok(items)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeepRules {
     pub folder_ids: Vec<i64>,
@@ -1071,7 +1071,7 @@ pub struct KeepRules {
     pub preferred_size: PreferredSize,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PreferredFormat {
     Ignore,
@@ -1079,7 +1079,7 @@ pub enum PreferredFormat {
     JpegHeic,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PreferredSize {
     Ignore,

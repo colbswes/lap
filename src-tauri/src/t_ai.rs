@@ -213,6 +213,66 @@ impl AiEngine {
     }
 
     fn load_session(path: &Path, model_name: &str) -> Result<Session, String> {
+        if model_name == "vision" {
+            #[cfg(target_os = "macos")]
+            {
+                let hw_result = Session::builder()
+                    .and_then(|b| b.with_optimization_level(GraphOptimizationLevel::Level3))
+                    .and_then(|b| b.with_intra_threads(AI_INTRA_THREADS))
+                    .and_then(|b| {
+                        b.with_execution_providers([
+                            ort::execution_providers::CoreMLExecutionProvider::default()
+                                .with_model_format(
+                                    ort::execution_providers::coreml::CoreMLModelFormat::MLProgram,
+                                )
+                                .with_compute_units(
+                                    ort::execution_providers::coreml::CoreMLComputeUnits::All,
+                                )
+                                .build(),
+                        ])
+                    })
+                    .and_then(|b| b.commit_from_file(path));
+                match hw_result {
+                    Ok(session) => {
+                        println!("AI vision model loaded with CoreML acceleration");
+                        return Ok(session);
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "CoreML vision model load failed, falling back to CPU: {}",
+                            error
+                        );
+                    }
+                }
+            }
+
+            #[cfg(target_os = "windows")]
+            {
+                let hw_result = Session::builder()
+                    .and_then(|b| b.with_optimization_level(GraphOptimizationLevel::Level3))
+                    .and_then(|b| b.with_intra_threads(AI_INTRA_THREADS))
+                    .and_then(|b| b.with_memory_pattern(false))
+                    .and_then(|b| {
+                        b.with_execution_providers([
+                            ort::execution_providers::DirectMLExecutionProvider::default().build(),
+                        ])
+                    })
+                    .and_then(|b| b.commit_from_file(path));
+                match hw_result {
+                    Ok(session) => {
+                        println!("AI vision model loaded with DirectML acceleration");
+                        return Ok(session);
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "DirectML vision model load failed, falling back to CPU: {}",
+                            error
+                        );
+                    }
+                }
+            }
+        }
+
         Session::builder()
             .map_err(|e| e.to_string())?
             .with_optimization_level(GraphOptimizationLevel::Level3)
