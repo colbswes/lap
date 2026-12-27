@@ -430,6 +430,30 @@ fn scan(
         .filter(|group| group.len() > 1)
         .collect();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
+    // Files may be deleted or merged while a background scan is in flight.
+    // Keep only members that still exist in `afiles` so FK constraints never fail.
+    let existing_ids: HashSet<i64> = {
+        let mut live = HashSet::new();
+        let all_ids: Vec<i64> = groups
+            .iter()
+            .flat_map(|group| group.iter().map(|&i| vectors[i].id))
+            .collect();
+        for chunk in all_ids.chunks(SQL_BATCH_SIZE) {
+            let placeholders = std::iter::repeat("?")
+                .take(chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!("SELECT id FROM afiles WHERE id IN ({placeholders})");
+            let mut stmt = tx.prepare(&sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params_from_iter(chunk.iter()), |row| row.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                live.insert(row.map_err(|e| e.to_string())?);
+            }
+        }
+        live
+    };
     tx.execute("DELETE FROM similarity_scans", [])
         .map_err(|e| e.to_string())?;
     // Keep visually identical copies in the review workflow. Bulk deletion
@@ -443,13 +467,22 @@ fn scan(
         ).map_err(|e| e.to_string())?;
         scans[kind] = tx.last_insert_rowid();
     }
+    let mut persisted_groups = 0u64;
     for group in &groups {
-        let (a, b) = (group[0], group[1]);
+        let surviving: Vec<usize> = group
+            .iter()
+            .copied()
+            .filter(|&i| existing_ids.contains(&vectors[i].id))
+            .collect();
+        if surviving.len() < 2 {
+            continue;
+        }
+        let (a, b) = (surviving[0], surviving[1]);
         let scan_id = scans[exact.contains(&(a.min(b), a.max(b))) as usize];
-        let member_scores: Vec<(usize, f32)> = group
+        let member_scores: Vec<(usize, f32)> = surviving
             .iter()
             .map(|&i| {
-                let sum: f32 = group
+                let sum: f32 = surviving
                     .iter()
                     .filter(|&&j| j != i)
                     .map(|&j| {
@@ -459,14 +492,14 @@ fn scan(
                             .unwrap_or(0.0)
                     })
                     .sum();
-                (i, sum / (group.len() - 1) as f32)
+                (i, sum / (surviving.len() - 1) as f32)
             })
             .collect();
         let &(representative, _) = member_scores
             .iter()
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .unwrap();
-        let latest_taken_date = group
+        let latest_taken_date = surviving
             .iter()
             .map(|&i| vectors[i].taken_date)
             .max()
@@ -481,7 +514,7 @@ fn scan(
             .fold(0.0f32, f32::max);
         tx.execute(
             "INSERT INTO similarity_groups(scan_id,representative_file_id,file_count,latest_taken_date,min_score,max_score) VALUES(?1,?2,?3,?4,?5,?6)",
-            params![scan_id, vectors[representative].id, group.len() as i64, latest_taken_date, min_score, max_score],
+            params![scan_id, vectors[representative].id, surviving.len() as i64, latest_taken_date, min_score, max_score],
         )
         .map_err(|e| e.to_string())?;
         let group_id = tx.last_insert_rowid();
@@ -492,6 +525,7 @@ fn scan(
             )
             .map_err(|e| e.to_string())?;
         }
+        persisted_groups += 1;
     }
     tx.execute("UPDATE similarity_scans SET group_count = (SELECT COUNT(*) FROM similarity_groups WHERE scan_id = similarity_scans.id)", [])
         .map_err(|e| e.to_string())?;
@@ -503,7 +537,7 @@ fn scan(
     let mut s = status.lock().unwrap();
     s.phase = "building_sets".into();
     s.current = s.total;
-    s.groups = groups.len() as u64;
+    s.groups = persisted_groups;
     Ok(())
 }
 

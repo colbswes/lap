@@ -171,6 +171,9 @@ fn merge_on(
         combine(&tx, k, d).map_err(|e| e.to_string())?;
         deleted.push(d);
     }
+    if request.visual_scope.is_none() {
+        crate::t_dedup::transfer_similarity_membership_on(&tx, keep, other)?;
+    }
     // Stage all catalog writes first. Cancellation or trash failure rolls them
     // back, and a failed metadata write never reaches the original.
     if AFile::batch_delete_on(&tx, &deleted)? != deleted.len() {
@@ -245,7 +248,7 @@ mod tests {
             INSERT INTO similarity_scans VALUES(1,'library|exact');
             INSERT INTO similarity_groups VALUES(9,1);
             INSERT INTO similarity_group_items VALUES(9,1,1),(9,2,0);
-            CREATE TABLE duplicate_group_items(group_id,file_id,is_keep);
+            CREATE TABLE duplicate_group_items(group_id,file_id REFERENCES afiles ON DELETE CASCADE,is_keep);
             INSERT INTO duplicate_group_items VALUES(9,1,1),(9,2,0);
         ").unwrap();
         (
@@ -373,5 +376,18 @@ mod tests {
             ),
             1
         );
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM duplicate_group_items"),
+            0
+        );
+    }
+
+    #[test]
+    fn merging_pair_dissolves_stored_group_without_rescan() {
+        let (mut c, req) = fixture();
+        let (ids, _) = merge_on(&mut c, &req, |_, _| Ok(())).unwrap();
+        assert_eq!(ids, [2, 4]);
+        assert_eq!(count(&c, "SELECT count(*) FROM similarity_groups"), 0);
+        assert_eq!(count(&c, "SELECT count(*) FROM similarity_group_items"), 0);
     }
 }

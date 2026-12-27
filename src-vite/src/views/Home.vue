@@ -580,9 +580,19 @@ onMounted(async () => {
   });
   // New items from folder syncs or album indexing get every analysis automatically;
   // Apple Photos additions request it from syncApplePhotos. Startup catches up on backlog.
-  for (const eventName of ['library-folder-sync-finished', 'index_finished', 'import-files-added']) {
-    unlistenAutoAnalyze.push(await listen(eventName, () => requestAutoAnalyze()));
-  }
+  unlistenAutoAnalyze.push(await listen('library-folder-sync-finished', (event: any) => {
+    const payload = event?.payload;
+    if (!payload || Number(payload.new_file_count || 0) > 0 || Number(payload.updated_file_count || 0) > 0) {
+      requestAutoAnalyze();
+    }
+  }));
+  unlistenAutoAnalyze.push(await listen('index_finished', (event: any) => {
+    const payload = event?.payload;
+    if (!payload || Number(payload.indexed ?? payload.processed ?? 0) > 0) {
+      requestAutoAnalyze();
+    }
+  }));
+  unlistenAutoAnalyze.push(await listen('import-files-added', () => requestAutoAnalyze()));
   requestAutoAnalyze();
   if (isMac) {
     void refreshApplePhotosConnection().then(id => { if (id) void syncApplePhotos(); });

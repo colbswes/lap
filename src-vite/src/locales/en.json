@@ -635,6 +635,9 @@
         "oldest_modified": "Prefer oldest modified"
       },
       "keep_label": "Keep",
+      "keeping_badge": "Keeping",
+      "keep_this": "Keep this",
+      "delete_badge": "Delete",
       "unkeep_label": "Unkeep",
       "delete_selected": "Delete Selected",
       "trash_all": "Move all to trash",

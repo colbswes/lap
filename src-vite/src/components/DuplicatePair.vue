@@ -1,13 +1,19 @@
 <template>
   <section class="min-h-0 flex-1 overflow-y-auto px-1 py-3 space-y-2">
-    <fieldset class="min-w-0 space-y-2" :disabled="busy">
+    <fieldset class="min-w-0 space-y-2">
       <legend class="text-xs font-semibold text-base-content/80">{{ $t('info_panel.dedup.choose_keep') }}</legend>
       <label v-for="item in rows" :key="item.file_id"
-        class="flex items-center gap-2 rounded-box border p-2 cursor-pointer transition-colors"
-        :class="item.is_keep ? 'border-primary/70 bg-primary/10' : 'border-base-content/10 hover:bg-base-100/50'">
+        class="flex items-center gap-2 rounded-box border p-2 transition-colors"
+        :class="[
+          busy ? 'cursor-wait' : 'cursor-pointer',
+          item.is_keep ? 'border-primary/70 bg-primary/10' : 'border-base-content/10 hover:bg-base-100/50',
+        ]"
+        @click.prevent="selectCard(item)">
         <input type="radio" :name="'keeper-' + group.id" class="radio radio-xs radio-primary"
           :checked="!!item.is_keep" :disabled="item.can_set_keep === false && !item.is_keep"
-          @click.prevent="choose(item.file_id)" />
+          @click.stop.prevent="selectCard(item)"
+          @keydown.space.prevent="selectCard(item)"
+          @keydown.enter.prevent="selectCard(item)" />
         <img v-if="item.file.thumbnail" :src="item.file.thumbnail" alt="" class="size-12 rounded-box object-cover shrink-0" />
         <div v-else class="size-12 skeleton rounded-box shrink-0"></div>
         <div class="min-w-0 flex-1">
@@ -22,7 +28,12 @@
             <span v-if="item.file.width">{{ item.file.width }} × {{ item.file.height }} · </span>{{ formatFileSize(getMediaItemSize(item.file)) }}
           </div>
         </div>
-        <span v-if="item.is_keep" class="text-xs font-semibold text-primary">{{ $t('info_panel.dedup.keep_label') }}</span>
+        <span v-if="item.is_keep" class="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-semibold bg-primary/15 text-primary">
+          {{ $t('info_panel.dedup.keep_label') }}
+        </span>
+        <span v-else class="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium bg-error/10 text-error/80">
+          {{ $t('info_panel.dedup.delete_badge') }}
+        </span>
       </label>
     </fieldset>
     <p class="text-xs leading-relaxed text-base-content/65" role="status">
@@ -55,7 +66,10 @@ const props = defineProps<{
   scope: string | null;
   setKeeper: (groupId: number, fileId: number) => Promise<void>;
 }>();
-const emit = defineEmits<{ merged: [ids: number[], other: any, keepId: number] }>();
+const emit = defineEmits<{
+  merged: [ids: number[], other: any, keepId: number];
+  preview: [fileId: number, rawPrimaryId?: number];
+}>();
 const toast = useToast();
 const { t } = useI18n();
 const busy = ref(false);
@@ -79,12 +93,25 @@ async function choose(id: number) {
   }
 }
 
+function selectCard(item: any) {
+  if (busy.value) return;
+  emit('preview', item.file_id, item.raw_pair_primary_id);
+  if (item.can_set_keep !== false && !item.is_keep) {
+    void choose(item.file_id);
+  }
+}
+
 async function merge() {
   if (busy.value || needsMotion.value || unavailable.value) return;
   busy.value = true;
   const libraryId = libConfig._libraryId;
   const kept = keeper.value;
   const discarded = other.value;
+  const showDiscardedForPrompt = inPhotos.value;
+  if (showDiscardedForPrompt) {
+    // Show the photo being removed behind Apple Photos' generic delete prompt.
+    emit('preview', discarded.file_id, discarded.raw_pair_primary_id);
+  }
   try {
     const ids = await dedupMergePair({
       libraryId, groupId: props.group.id, visualScope: props.scope,
@@ -95,7 +122,10 @@ async function merge() {
     emit('merged', ids, discarded.file, kept.file_id);
     toast.success(t('info_panel.dedup.merged', { name: kept.file.name }));
   } catch (error) {
-    if (libConfig._libraryId === libraryId) toast.error(String(error));
+    if (libConfig._libraryId === libraryId) {
+      if (showDiscardedForPrompt) emit('preview', kept.file_id, kept.raw_pair_primary_id);
+      toast.error(String(error));
+    }
   } finally {
     busy.value = false;
   }

@@ -774,6 +774,10 @@ pub struct SyncReport {
     pub added: usize,
     pub updated: usize,
     pub removed: usize,
+    #[serde(skip)]
+    pub removed_file_ids: Vec<i64>,
+    #[serde(skip)]
+    pub duplicates_affected: crate::t_dedup::DuplicateDeleteImpact,
 }
 
 fn folder_for(conn: &Connection, album_id: i64, path: &str) -> rusqlite::Result<i64> {
@@ -963,6 +967,21 @@ pub(crate) fn sync_album_in(
         )
         .map_err(|e| e.to_string())?;
     }
+    if !gone.is_empty() {
+        let mut find_stmt = tx
+            .prepare("SELECT file_id FROM photos_source_files WHERE asset_id = ?1")
+            .map_err(|e| e.to_string())?;
+        for id in &gone {
+            let rows = find_stmt
+                .query_map([id], |row| row.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                report.removed_file_ids.push(row.map_err(|e| e.to_string())?);
+            }
+        }
+    }
+    report.duplicates_affected =
+        crate::t_dedup::check_deleted_duplicate_impact(&tx, &report.removed_file_ids)?;
     for id in &gone {
         tx.execute(
             "DELETE FROM afiles WHERE id IN (SELECT file_id FROM photos_source_files WHERE asset_id = ?1)",
@@ -971,6 +990,7 @@ pub(crate) fn sync_album_in(
         .map_err(|e| e.to_string())?;
         report.removed += 1;
     }
+    crate::t_dedup::repair_duplicate_groups_on(&tx, report.duplicates_affected)?;
     for asset in &added {
         let created = chrono::DateTime::from_timestamp(asset.created.unwrap_or(asset.modified), 0)
             .map(|utc| utc.with_timezone(&chrono::Local))
@@ -1060,10 +1080,26 @@ fn sync_album(album_id: i64) -> Result<SyncReport, String> {
     Ok(report)
 }
 
-fn emit_refresh(app: &tauri::AppHandle) {
+fn emit_refresh(app: &tauri::AppHandle, report: &SyncReport) {
     use tauri::Emitter;
-    let _ = app.emit("library-folder-sync-finished", ());
+    let _ = app.emit(
+        "library-folder-sync-finished",
+        serde_json::json!({
+            "new_file_count": report.added,
+            "updated_file_count": report.updated,
+            "deleted_file_count": report.removed,
+        }),
+    );
     let _ = app.emit("library-total-refreshed", serde_json::json!({ "source": "apple-photos" }));
+    if report.duplicates_affected.any() {
+        let library_id = crate::t_config::current_library_id().unwrap_or_default();
+        crate::t_dedup::emit_duplicates_deleted(
+            app,
+            &library_id,
+            &report.removed_file_ids,
+            report.duplicates_affected,
+        );
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1110,7 +1146,7 @@ pub async fn photos_source_connect(app: tauri::AppHandle, name: String) -> Resul
     })
     .await
     .map_err(|e| e.to_string())??;
-    emit_refresh(&app);
+    emit_refresh(&app, &report);
     Ok(report)
 }
 
@@ -1123,8 +1159,10 @@ pub async fn photos_source_sync(app: tauri::AppHandle) -> Result<Option<SyncRepo
     })
     .await
     .map_err(|e| e.to_string())??;
-    if report.as_ref().is_some_and(|r| r.added + r.updated + r.removed > 0) {
-        emit_refresh(&app);
+    if let Some(ref r) = report
+        && r.added + r.updated + r.removed > 0
+    {
+        emit_refresh(&app, r);
     }
     Ok(report)
 }

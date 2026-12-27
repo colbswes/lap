@@ -695,24 +695,29 @@ pub async fn list_album_subfolders(path: String) -> Result<Vec<String>, String> 
 
 /// remove an album
 #[tauri::command]
-pub async fn remove_album(state: State<'_, IndexCancellation>, id: i64) -> Result<usize, String> {
+pub async fn remove_album(app_handle: AppHandle, state: State<'_, IndexCancellation>, id: i64) -> Result<usize, String> {
     let _removal_guard = t_utils::AlbumRemovalGuard::acquire(id);
     state.0.lock().unwrap().insert(id, true);
     t_utils::wait_for_album_scan_end(id).await?;
 
-    let result = {
+    let (result, duplicate_impact) = {
         let album_sync_lock = t_utils::album_sync_lock(id);
         let _album_sync_guard = album_sync_lock
             .lock()
             .map_err(|_| format!("Album sync lock poisoned: {}", id))?;
-        Album::delete_from_db(id)
-            .map_err(|e| format!("Error while removing album with id {}: {}", id, e))?
+        let removed = Album::delete_from_db(id)
+            .map_err(|e| format!("Error while removing album with id {}: {}", id, e))?;
+        let impact = crate::t_dedup::repair_orphaned_duplicate_groups().unwrap_or_default();
+        (removed, impact)
     };
     t_utils::release_album_sync_lock(id);
 
     let library_id = crate::t_config::load_app_config()
         .map(|c| c.current_library_id)
         .unwrap_or_else(|_| "default".to_string());
+    if duplicate_impact.any() {
+        crate::t_dedup::emit_duplicates_deleted(&app_handle, &library_id, &[], duplicate_impact);
+    }
     if let Err(error) = crate::t_cache_storage::remove_album_cache(&library_id, id) {
         eprintln!("Album {id} was removed, but its thumbnail cache could not be cleaned: {error}");
     }
@@ -1205,7 +1210,7 @@ mod folder_trash_failure_tests {
 }
 
 #[tauri::command]
-pub fn delete_folder(folder_path: &str, library_id: &str, expected_identity: &str) -> Result<FolderTrashResult, String> {
+pub fn delete_folder(app_handle: AppHandle, folder_path: &str, library_id: &str, expected_identity: &str) -> Result<FolderTrashResult, String> {
     with_current_library(library_id, || {
         validate_folder_delete(folder_path, library_id)?;
         verify_folder_delete_identity(folder_path, expected_identity)?;
@@ -1237,20 +1242,31 @@ pub fn delete_folder(folder_path: &str, library_id: &str, expected_identity: &st
         }
         let deleted_count = AFolder::delete_folder(folder_path)
             .map_err(|e| format!("Error while deleting folder from DB: {}", e))?;
+        if let Ok(impact) = crate::t_dedup::repair_orphaned_duplicate_groups()
+            && impact.any()
+        {
+            crate::t_dedup::emit_duplicates_deleted(&app_handle, library_id, &[], impact);
+        }
         Ok(FolderTrashResult { deleted_count, can_delete_permanently: false, may_have_partially_completed: false, error: None })
     })
 }
 
 /// permanently delete a folder (skip trash)
 #[tauri::command]
-pub fn delete_folder_permanently(folder_path: &str, library_id: &str, expected_identity: &str) -> Result<usize, String> {
+pub fn delete_folder_permanently(app_handle: AppHandle, folder_path: &str, library_id: &str, expected_identity: &str) -> Result<usize, String> {
     with_current_library(library_id, || {
         validate_folder_delete(folder_path, library_id)?;
         verify_folder_delete_identity(folder_path, expected_identity)?;
         t_utils::delete_folder_permanently(folder_path)?;
 
-        AFolder::delete_folder(folder_path)
-            .map_err(|e| format!("Error while deleting folder from DB: {}", e))
+        let deleted_count = AFolder::delete_folder(folder_path)
+            .map_err(|e| format!("Error while deleting folder from DB: {}", e))?;
+        if let Ok(impact) = crate::t_dedup::repair_orphaned_duplicate_groups()
+            && impact.any()
+        {
+            crate::t_dedup::emit_duplicates_deleted(&app_handle, library_id, &[], impact);
+        }
+        Ok(deleted_count)
     })
 }
 
@@ -2192,6 +2208,7 @@ pub fn end_file_transfer_batch(batch_id: u64) {
 /// move a file outside the library and remove its database record
 #[tauri::command]
 pub fn move_file_outside_library(
+    app_handle: AppHandle,
     file_id: i64,
     file_path: &str,
     new_folder_path: &str,
@@ -2199,9 +2216,14 @@ pub fn move_file_outside_library(
     batch_id: Option<u64>,
     group_raw_pairs: bool,
 ) -> Result<String, String> {
-    crate::metadata::files::with_transfer_cache(batch_id, |xmp_cache| {
+    let (moved_path, deleted_ids, impact) = crate::metadata::files::with_transfer_cache(batch_id, |xmp_cache| {
         move_file_outside_library_with_cache(file_id, file_path, new_folder_path, conflict_policy, group_raw_pairs, xmp_cache)
-    })
+    })?;
+    if impact.any() {
+        let library_id = crate::t_config::current_library_id().unwrap_or_default();
+        crate::t_dedup::emit_duplicates_deleted(&app_handle, &library_id, &deleted_ids, impact);
+    }
+    Ok(moved_path)
 }
 
 fn move_file_outside_library_with_cache(
@@ -2211,7 +2233,7 @@ fn move_file_outside_library_with_cache(
     conflict_policy: &str,
     group_raw_pairs: bool,
     xmp_cache: &mut crate::metadata::files::Cache,
-) -> Result<String, String> {
+) -> Result<(String, Vec<i64>, crate::t_dedup::DuplicateDeleteImpact), String> {
     let policy = t_utils::FileConflictPolicy::from_str(conflict_policy);
     let (primary_target, sidecar_plans) =
         resolve_group_primary_target(Some(file_id), file_path, new_folder_path, policy, group_raw_pairs, xmp_cache)?;
@@ -2230,23 +2252,27 @@ fn move_file_outside_library_with_cache(
         }
     }
 
-    if let Err(error) = AFile::batch_delete(&delete_ids) {
-        let rollback_error = transfer.rollback_move(Path::new(file_path)).err();
-        rollback_moved_components(component_transfers);
-        return Err(match rollback_error {
-            Some(rollback_error) => format!(
-                "Error while removing file from DB: {}; rollback also failed: {}",
-                error, rollback_error
-            ),
-            None => format!("Error while removing file from DB: {}", error),
-        });
-    }
+    let impact = match AFile::batch_delete_with_impact(&delete_ids) {
+        Ok((_, impact)) => impact,
+        Err(error) => {
+            let rollback_error = transfer.rollback_move(Path::new(file_path)).err();
+            rollback_moved_components(component_transfers);
+            return Err(match rollback_error {
+                Some(rollback_error) => format!(
+                    "Error while removing file from DB: {}; rollback also failed: {}",
+                    error, rollback_error
+                ),
+                None => format!("Error while removing file from DB: {}", error),
+            });
+        }
+    };
 
     for (_, _, transfer) in component_transfers {
         transfer.finalize()?;
     }
     xmp.commit_with_cache(xmp_cache);
-    transfer.finalize()
+    let moved_path = transfer.finalize()?;
+    Ok((moved_path, delete_ids, impact))
 }
 
 /// copy a file to dest folder
@@ -3371,21 +3397,42 @@ pub async fn import_clipboard(
 
 /// delete a file
 #[tauri::command]
-pub fn delete_file(file_id: i64, file_path: &str, group_raw_pairs: bool) -> Result<BatchDeleteResult, String> {
-    delete_file_group(file_id, file_path, false, group_raw_pairs)
+pub fn delete_file(app_handle: AppHandle, file_id: i64, file_path: &str, group_raw_pairs: bool) -> Result<BatchDeleteResult, String> {
+    let result = delete_file_group(file_id, file_path, false, group_raw_pairs)?;
+    if result.duplicates_affected.any() {
+        let library_id = crate::t_config::current_library_id().unwrap_or_default();
+        crate::t_dedup::emit_duplicates_deleted(
+            &app_handle,
+            &library_id,
+            &result.deleted_file_ids,
+            result.duplicates_affected,
+        );
+    }
+    Ok(result)
 }
 
 /// delete a file permanently
 #[tauri::command]
 pub fn delete_file_permanently(
+    app_handle: AppHandle,
     file_id: i64,
     file_path: &str,
     group_raw_pairs: bool,
 ) -> Result<BatchDeleteResult, String> {
-    delete_file_group(file_id, file_path, true, group_raw_pairs)
+    let result = delete_file_group(file_id, file_path, true, group_raw_pairs)?;
+    if result.duplicates_affected.any() {
+        let library_id = crate::t_config::current_library_id().unwrap_or_default();
+        crate::t_dedup::emit_duplicates_deleted(
+            &app_handle,
+            &library_id,
+            &result.deleted_file_ids,
+            result.duplicates_affected,
+        );
+    }
+    Ok(result)
 }
 
-fn delete_file_group(
+pub(crate) fn delete_file_group(
     file_id: i64,
     file_path: &str,
     permanently: bool,
@@ -3404,10 +3451,15 @@ fn delete_file_group(
 fn delete_photos_items(files: &[(i64, String)]) -> Result<BatchDeleteResult, String> {
     let paths: Vec<String> = files.iter().map(|(_, path)| path.clone()).collect();
     let deleted_file_ids = crate::t_photos_source::delete_from_photos(&paths)?;
-    AFile::batch_delete(&deleted_file_ids)
+    let (_, duplicates_affected) = AFile::batch_delete_with_impact(&deleted_file_ids)
         .map_err(|e| format!("Error while deleting removed files from DB: {}", e))?;
     let kept: Vec<i64> = files.iter().map(|(id, _)| *id).filter(|id| !deleted_file_ids.contains(id)).collect();
-    Ok(BatchDeleteResult { failed_count: kept.len(), deleted_file_ids, trash_failed_file_ids: kept })
+    Ok(BatchDeleteResult {
+        failed_count: kept.len(),
+        deleted_file_ids,
+        trash_failed_file_ids: kept,
+        duplicates_affected,
+    })
 }
 
 pub(crate) fn delete_file_group_with(
@@ -3437,6 +3489,7 @@ pub(crate) fn delete_file_group_with(
             failed_count: 1,
             deleted_file_ids: Vec::new(),
             trash_failed_file_ids: vec![file_id],
+            duplicates_affected: Default::default(),
         });
     }
     deleted_file_ids.push(file_id);
@@ -3468,7 +3521,7 @@ pub(crate) fn delete_file_group_with(
                 .filter_map(|file| file.file_path.as_deref().map(Path::new))), permanently,
     ) { delete_errors.push(error); }
 
-    AFile::batch_delete(&deleted_file_ids)
+    let (_, duplicates_affected) = AFile::batch_delete_with_impact(&deleted_file_ids)
         .map_err(|e| format!("Error while deleting removed files from DB: {}", e))?;
 
     let failed_count = usize::from(!delete_errors.is_empty());
@@ -3479,6 +3532,7 @@ pub(crate) fn delete_file_group_with(
         failed_count,
         deleted_file_ids,
         trash_failed_file_ids: Vec::new(),
+        duplicates_affected,
     })
 }
 
@@ -3502,6 +3556,8 @@ pub struct BatchDeleteResult {
     pub deleted_file_ids: Vec<i64>,
     pub failed_count: usize,
     pub trash_failed_file_ids: Vec<i64>,
+    #[serde(default)]
+    pub duplicates_affected: crate::t_dedup::DuplicateDeleteImpact,
 }
 
 #[derive(Deserialize)]
@@ -3522,12 +3578,17 @@ pub struct FileDeleteSelection {
 
 #[tauri::command]
 pub async fn batch_delete_files(
+    app_handle: AppHandle,
     files: Vec<BatchDeleteFile>,
     permanently: bool,
     group_raw_pairs: bool,
     selection: Option<FileDeleteSelection>,
 ) -> Result<BatchDeleteResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let library_id = selection
+        .as_ref()
+        .map(|s| s.library_id.clone())
+        .unwrap_or_else(|| crate::t_config::current_library_id().unwrap_or_default());
+    let result = tauri::async_runtime::spawn_blocking(move || {
         if let Some(selection) = selection {
             return with_current_library(&selection.library_id, || {
                 delete_selected_files(files, permanently, &selection, group_raw_pairs)
@@ -3536,7 +3597,16 @@ pub async fn batch_delete_files(
         delete_files_grouped(files, permanently, group_raw_pairs)
     })
         .await
-        .map_err(|e| format!("Failed to run batch delete: {}", e))?
+        .map_err(|e| format!("Failed to run batch delete: {}", e))??;
+    if result.duplicates_affected.any() {
+        crate::t_dedup::emit_duplicates_deleted(
+            &app_handle,
+            &library_id,
+            &result.deleted_file_ids,
+            result.duplicates_affected,
+        );
+    }
+    Ok(result)
 }
 
 fn delete_selected_files(
@@ -3884,7 +3954,12 @@ fn delete_resolved_files(
         Some(delete_photos_items(&photos.iter().map(|f| (f.file_id, f.file_path.clone())).collect::<Vec<_>>())?)
     };
     let mut result = if files.is_empty() {
-        BatchDeleteResult { deleted_file_ids: Vec::new(), failed_count: 0, trash_failed_file_ids: Vec::new() }
+        BatchDeleteResult {
+            deleted_file_ids: Vec::new(),
+            failed_count: 0,
+            trash_failed_file_ids: Vec::new(),
+            duplicates_affected: Default::default(),
+        }
     } else {
         delete_local_files(files, permanently, group_raw_pairs, resolved_components, cleanup_sidecars)?
     };
@@ -3892,6 +3967,7 @@ fn delete_resolved_files(
         result.deleted_file_ids.extend(photos.deleted_file_ids);
         result.failed_count += photos.failed_count;
         result.trash_failed_file_ids.extend(photos.trash_failed_file_ids);
+        result.duplicates_affected.merge(photos.duplicates_affected);
     }
     Ok(result)
 }
@@ -3989,7 +4065,7 @@ fn delete_local_files(
         ) { failed_count += 1; eprintln!("Failed to delete XMP sidecars: {error}"); }
     }
 
-    AFile::batch_delete(&deleted_file_ids)
+    let (_, duplicates_affected) = AFile::batch_delete_with_impact(&deleted_file_ids)
         .map_err(|e| format!("Error while deleting files from DB: {}", e))?;
     let deleted_ids: HashSet<_> = deleted_file_ids.iter().copied().collect();
     let deleted_paths: Vec<String> = delete_groups
@@ -4011,6 +4087,7 @@ fn delete_local_files(
         failed_count,
         deleted_file_ids,
         trash_failed_file_ids,
+        duplicates_affected,
     })
 }
 

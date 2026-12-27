@@ -488,6 +488,7 @@
             :selected-file-id="fileList[selectedItemIndex]?.id"
             :dedup-scan-key="dedupScanKey"
             :similar-scan-key="similarScanKey"
+            :refresh-tick="duplicateRefreshTick"
             :panel-open="isDedupPanelOpen"
             :similarity-threshold="similarPhotoGroupingThreshold"
             :dedup-query-params="dedupQueryParams"
@@ -3007,6 +3008,7 @@ async function importDroppedFiles(filePaths: string[], folderId: number, folderP
 
 async function refreshImportedFiles(albumId: number, folderPath: string) {
   requestAutoAnalyze();
+  queueDuplicateRefresh();
   await refreshFolderSidebarCounts([folderPath]);
   await refreshAffectedAlbums([albumId]);
   await refreshLibraryTotalCount();
@@ -3061,6 +3063,7 @@ async function importFilesToFolder(target: { albumId: number; folderPath: string
     fileImportSuccess.value = paths.length - errors.length;
     if (fileImportSuccess.value > 0) {
       requestAutoAnalyze();
+      queueDuplicateRefresh();
       await refreshFolderSidebarCounts([destination.folderPath]);
       if (!isCurrent()) return;
       await refreshAffectedAlbums([destination.albumId], true);
@@ -4156,9 +4159,9 @@ watch(
 let suppressPersonContextRefresh = false;
 // Snapshot the unfiltered library query before navigation sets any filters.
 const dedupQueryParams = { ...currentQueryParams.value };
-const duplicateRevision = ref(0);
+const duplicateRefreshTick = ref(0);
 const dedupScanKey = computed(() =>
-  `library:${libConfig._libraryId}|raw-pairs:${Boolean(config.settings.groupRawJpegPairs)}|revision:${duplicateRevision.value}`
+  `library:${libConfig._libraryId}|raw-pairs:${Boolean(config.settings.groupRawJpegPairs)}`
 );
 const similarPhotoGroupingThreshold = computed(() => {
   const index = config.settings.similarPhotos?.groupingThresholdIndex ?? 1;
@@ -5641,10 +5644,11 @@ const handleKeyDown = (e: any) => {
 // --- Indexing Logic ---
 let unlistenIndexProgress: (() => void) | undefined;
 let unlistenDuplicateInputs: (() => void) | undefined;
+let unlistenLibraryFolderSync: (() => void) | undefined;
 let duplicateRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 function queueDuplicateRefresh() {
   clearTimeout(duplicateRefreshTimer);
-  duplicateRefreshTimer = setTimeout(() => { duplicateRevision.value++; }, 1200);
+  duplicateRefreshTimer = setTimeout(() => { duplicateRefreshTick.value++; }, 1200);
 }
 let unlistenIndexFinished: (() => void) | undefined;
 let unlistenThumbnailReady: (() => void) | undefined;
@@ -6202,6 +6206,7 @@ onMounted( async() => {
     refreshContentForPersonChange();
   });
   unlistenImportFilesAdded = await listen('import-files-added', (event: any) => {
+    queueDuplicateRefresh();
     void handleImportFilesAdded(event);
   });
   unlistenImportFilesToFolder = await listen('import-files-to-folder', (event: any) => {
@@ -6619,11 +6624,18 @@ onMounted( async() => {
   unlistenDuplicateInputs = await listen<string>('duplicate-inputs-ready', ({ payload }) => {
     if (payload === libConfig._libraryId) queueDuplicateRefresh();
   });
+  unlistenLibraryFolderSync = await listen('library-folder-sync-finished', (event: any) => {
+    const payload = event?.payload;
+    if (payload && Number(payload.new_file_count || 0) > 0) {
+      queueDuplicateRefresh();
+    }
+  });
   unlistenIndexFinished = await listenIndexFinished(async (event: any) => {
     if (event.payload.library_id && event.payload.library_id !== libConfig._libraryId) return;
     const metadataFailed = Number(event.payload.metadata_failed || 0);
     if (metadataFailed > 0) toast.warning(t('msgbox.file_refresh.metadata_failed', { count: metadataFailed.toLocaleString() }));
     const { album_id, phase, indexed, processed, search_ready, total, search_total, failed } = event.payload;
+    if (Number(indexed || processed || 0) > 0) queueDuplicateRefresh();
     // notify album list to update cover
     await tauriEmit('album-cover-changed', { albumId: album_id, fileId: null });
     const shouldRefreshCurrentView =
@@ -6981,6 +6993,7 @@ onBeforeUnmount(() => {
   if (unlistenIndexProgress) unlistenIndexProgress();
   clearTimeout(duplicateRefreshTimer);
   unlistenDuplicateInputs?.();
+  unlistenLibraryFolderSync?.();
   if (unlistenIndexFinished) unlistenIndexFinished();
   if (unlistenThumbnailReady) unlistenThumbnailReady();
   if (unlistenRefreshContent) unlistenRefreshContent();
@@ -10101,7 +10114,6 @@ async function executeFileDeletion(plan: NonNullable<typeof fileDeletePlan.value
         await refreshFolderSidebarCounts(updatedFiles.map(file => getFolderPath(file.file_path)));
         await refreshAffectedAlbums([...new Set(updatedFiles.map(file => Number(file.album_id || 0)))]);
         await refreshLibraryTotalCount();
-        if (isDedupPanelOpen.value) await dedupPaneRef.value?.refreshGroups();
       } catch (error) {
         // The files are already deleted; a refresh failure must not turn the
         // operation into a misleading delete failure.
@@ -11255,6 +11267,7 @@ const handleDedupPreviewFile = (fileId: number, rawPrimaryId?: number) => {
     if (requestId !== dedupNavigationRequestId) return;
     if (index === -1) return;
     selectedItemIndex.value = index;
+    updateSelectedImage(index);
     handleItemDblClicked(index);
   });
 };

@@ -223,12 +223,10 @@ pub fn auto_analyze(
 
 fn run_analysis(app: &AppHandle, options: AnalysisOptions) -> bool {
     let mut saw_new_arrivals = false;
-    let library = current_library();
     match embed_pending(app) {
         Ok(more) => saw_new_arrivals |= more,
         Err(error) => eprintln!("Auto analysis: embeddings: {error}"),
     }
-    let _ = app.emit("duplicate-inputs-ready", library);
     if options.faces {
         match scan_faces(app, options.cluster_epsilon) {
             Ok(more) => saw_new_arrivals |= more,
@@ -409,6 +407,9 @@ fn embed_pending(app: &AppHandle) -> Result<bool, String> {
     }
     if current_library() != library_id {
         return Ok(false);
+    }
+    if failed < ids.len() {
+        let _ = app.emit("duplicate-inputs-ready", library_id);
     }
     Ok(update_left_over(EMBEDDINGS, &ids, &pending_ids(EMBED_PENDING_SQL)?))
 }

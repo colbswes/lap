@@ -3849,28 +3849,44 @@ impl AFile {
     pub fn delete(id: i64) -> Result<usize, String> {
         let mut conn = open_conn()?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let impact = crate::t_dedup::check_deleted_duplicate_impact(&tx, &[id])?;
         tx.execute("DELETE FROM athumbs WHERE file_id = ?1", params![id])
             .map_err(|e| e.to_string())?;
         let result = tx
             .execute("DELETE FROM afiles WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
+        crate::t_dedup::repair_duplicate_groups_on(&tx, impact)?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(result)
     }
 
     pub fn batch_delete(ids: &[i64]) -> Result<usize, String> {
+        Self::batch_delete_with_impact(ids).map(|(deleted, _)| deleted)
+    }
+
+    pub fn batch_delete_with_impact(
+        ids: &[i64],
+    ) -> Result<(usize, crate::t_dedup::DuplicateDeleteImpact), String> {
         if ids.is_empty() {
-            return Ok(0);
+            return Ok((0, crate::t_dedup::DuplicateDeleteImpact::default()));
         }
 
         let mut conn = open_conn()?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        let deleted = Self::batch_delete_on(&tx, ids)?;
+        let (deleted, impact) = Self::batch_delete_on_with_impact(&tx, ids)?;
         tx.commit().map_err(|e| e.to_string())?;
-        Ok(deleted)
+        Ok((deleted, impact))
     }
 
     pub(crate) fn batch_delete_on(tx: &rusqlite::Transaction<'_>, ids: &[i64]) -> Result<usize, String> {
+        Self::batch_delete_on_with_impact(tx, ids).map(|(deleted, _)| deleted)
+    }
+
+    pub(crate) fn batch_delete_on_with_impact(
+        tx: &rusqlite::Transaction<'_>,
+        ids: &[i64],
+    ) -> Result<(usize, crate::t_dedup::DuplicateDeleteImpact), String> {
+        let impact = crate::t_dedup::check_deleted_duplicate_impact(tx, ids)?;
         let mut deleted = 0;
         {
             let mut thumb_stmt = tx
@@ -3889,7 +3905,8 @@ impl AFile {
                 deleted += file_stmt.execute(params![id]).map_err(|e| e.to_string())?;
             }
         }
-        Ok(deleted)
+        crate::t_dedup::repair_duplicate_groups_on(tx, impact)?;
+        Ok((deleted, impact))
     }
 
     pub fn update_moved_file_group(

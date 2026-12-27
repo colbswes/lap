@@ -35,7 +35,7 @@ function fixture() {
     dedupMergePair: async request => { calls.push(request); return [1, 3]; },
     emit: (...args) => calls.push(args),
   };
-  const create = new Function(...Object.keys(values), code + ';return { choose, merge, rows, canMergePair };');
+  const create = new Function(...Object.keys(values), code + ';return { choose, selectCard, merge, rows, canMergePair };');
   return { ...create(...Object.values(values)), props, calls };
 }
 
@@ -48,12 +48,13 @@ test('a Photos Live pair uses one stable Keep choice even when bulk delete is pr
   await choosing;
   assert.deepEqual(rows.value.map(row => row.file_id), [1,2]);
   await Promise.all([merge(), merge()]);
-  assert.deepEqual(calls[0], {
+  assert.deepEqual(calls[0], ['preview', 1, undefined]);
+  assert.deepEqual(calls[1], {
     libraryId: 'library', groupId: 7, visualScope: 'library|exact',
     keepId: 2, otherId: 1, keepPath: '/.lap-apple-photos/1/2', otherPath: '/.lap-apple-photos/1/1',
   });
-  assert.deepEqual(calls[1], ['merged', [1,3], rows.value[0].file, 2]);
-  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[2], ['merged', [1,3], rows.value[0].file, 2]);
+  assert.equal(calls.length, 3);
 });
 
 test('offline originals and an unpreserved motion clip block merge', async () => {
@@ -77,4 +78,14 @@ test('multi-item sets and linked local components retain their existing review c
   group.items[0].file.media_subtype = null;
   group.items.push(group.items[1]);
   assert.equal(canMergePair(group), false);
+});
+
+test('clicking either pair card previews that image and switches keep when needed', async () => {
+  const { selectCard, rows, calls } = fixture();
+  selectCard(rows.value[0]);
+  assert.deepEqual(calls, [['preview', 1, undefined]]);
+  selectCard(rows.value[1]);
+  await Promise.resolve();
+  assert.deepEqual(calls, [['preview', 1, undefined], ['preview', 2, undefined]]);
+  assert.equal(rows.value.find(row => row.file_id === 2).is_keep, 1);
 });

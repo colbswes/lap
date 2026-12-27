@@ -34,7 +34,7 @@
     >
       <div v-if="dedupScanError" class="m-auto text-center text-sm">
         <p>{{ $t('info_panel.dedup.error_title') }}</p>
-        <PanelActionButton class="mx-auto mt-2" :icon="IconRefresh" primary @click="sync.refresh()">
+        <PanelActionButton class="mx-auto mt-2" :icon="IconRefresh" primary @click="rescan()">
           {{ $t('info_panel.dedup.rescan') }}
         </PanelActionButton>
       </div>
@@ -57,7 +57,7 @@
               class="mx-auto"
               :icon="IconRefresh"
               primary
-              @click="sync.refresh()"
+              @click="rescan()"
             >
               {{ $t('info_panel.dedup.rescan') }}
             </PanelActionButton>
@@ -124,7 +124,8 @@
             <div class="h-1 w-full splitter-indicator splitter-horizontal" :class="{ 'splitter-dragging': isDraggingDuplicateSplitter }"></div>
           </div>
           <DuplicatePair v-if="canMergePair(activeSimilarGroup)" :key="activeSimilarGroup.id"
-            :group="activeSimilarGroup" :scope="visualScope" :set-keeper="setSimilarKeep" @merged="onMerged" />
+            :group="activeSimilarGroup" :scope="visualScope" :set-keeper="(groupId, fileId) => setSimilarKeep(groupId, fileId, false)"
+            @preview="(fileId, rawPrimaryId) => emit('preview-file', fileId, rawPrimaryId)" @merged="onMerged" />
           <div v-else-if="activeSimilarGroup" class="min-h-0 flex-1 overflow-y-auto px-1 py-3 space-y-3">
             <div class="flex items-center gap-2">
               <span class="text-[10px] uppercase tracking-widest font-bold text-base-content/30">
@@ -162,10 +163,10 @@
                 tabindex="0"
                 class="group/row w-full rounded-box p-2.5 border text-left transition-colors cursor-pointer"
                 :class="getDedupItemClass(item.file_id, item.is_keep !== 1 && isSimilarSelected(activeSimilarGroup.id, item.file_id))"
-                @click="handleSimilarSelection(item.file_id)"
+                @click="handleSimilarSelection(item.file_id, true)"
                 @dblclick="handleSimilarSelection(item.file_id, true)"
-                @keydown.enter.self="handleSimilarSelection(item.file_id)"
-                @keydown.space.self.prevent="handleSimilarSelection(item.file_id)"
+                @keydown.enter.self="handleSimilarSelection(item.file_id, true)"
+                @keydown.space.self.prevent="handleSimilarSelection(item.file_id, true)"
               >
                 <div class="flex items-center gap-2">
                   <label v-if="item.is_keep !== 1" class="flex items-center shrink-0" :class="!canSelectForDeletion(item) ? 'cursor-not-allowed' : 'cursor-pointer'" @click.stop @dblclick.stop>
@@ -214,18 +215,20 @@
                       {{ $t(`file_info.${preferredDateField}`) }}: {{ formatTimestamp(item.file[preferredDateField], 'date_time') }}
                     </div>
                   </div>
-                  <div class="shrink-0 w-16 min-h-10 flex flex-col items-center justify-center gap-0.5">
-                    <span v-if="item.is_keep === 1" class="thumb-badge">KEEP</span>
+                  <div class="shrink-0 w-20 min-h-10 flex flex-col items-center justify-center gap-0.5">
+                    <span v-if="item.is_keep === 1" class="rounded px-1.5 py-0.5 text-[11px] font-semibold bg-primary/15 text-primary">
+                      {{ $t('info_panel.dedup.keeping_badge') }}
+                    </span>
                     <PanelActionButton
                       v-else
                       size="small"
                       class="transition-opacity"
                       :class="keepActionClass(item.file_id)"
-                      :title="$t('info_panel.dedup.keep_label')"
-                      :aria-label="$t('info_panel.dedup.keep_label')"
+                      :title="$t('info_panel.dedup.keep_this')"
+                      :aria-label="$t('info_panel.dedup.keep_this')"
                       @click.stop="setSimilarKeep(activeSimilarGroup.id, item.file_id)"
                     >
-                      {{ $t('info_panel.dedup.keep_label') }}
+                      {{ $t('info_panel.dedup.keep_this') }}
                     </PanelActionButton>
                   </div>
                 </div>
@@ -330,7 +333,8 @@
           <div class="h-1 w-full splitter-indicator splitter-horizontal" :class="{ 'splitter-dragging': isDraggingDuplicateSplitter }"></div>
         </div>
         <DuplicatePair v-if="canMergePair(activeGroup)" :key="activeGroup.id"
-          :group="activeGroup" :scope="null" :set-keeper="setKeep" @merged="onMerged" />
+          :group="activeGroup" :scope="null" :set-keeper="(groupId, fileId) => setKeep(groupId, fileId, false)"
+          @preview="(fileId, rawPrimaryId) => emit('preview-file', fileId, rawPrimaryId)" @merged="onMerged" />
         <div v-else-if="activeGroup" class="min-h-0 flex-1 overflow-y-auto px-1 py-3 space-y-3">
           <div class="flex items-center gap-2">
             <span class="text-[10px] uppercase tracking-widest font-bold text-base-content/30">
@@ -371,10 +375,10 @@
               tabindex="0"
               class="group/row w-full rounded-box p-2.5 border text-left transition-colors cursor-pointer"
               :class="getDedupItemClass(item.file_id, item.is_keep !== 1 && isDupSelected(activeGroup.id, item.file_id), item.raw_pair_primary_id)"
-              @click="handleDuplicateSelection(item)"
+              @click="handleDuplicateSelection(item, true)"
               @dblclick="handleDuplicateSelection(item, true)"
-              @keydown.enter.self="handleDuplicateSelection(item)"
-              @keydown.space.self.prevent="handleDuplicateSelection(item)"
+              @keydown.enter.self="handleDuplicateSelection(item, true)"
+              @keydown.space.self.prevent="handleDuplicateSelection(item, true)"
             >
               <div class="flex items-center gap-2">
                 <label v-if="item.is_keep !== 1" class="flex items-center shrink-0" :class="!canSelectForDeletion(item) ? 'cursor-not-allowed' : 'cursor-pointer'" @click.stop @dblclick.stop>
@@ -416,18 +420,20 @@
                     {{ $t(`file_info.${preferredDateField}`) }}: {{ formatTimestamp(item.file[preferredDateField], 'date_time') }}
                   </div>
                 </div>
-                <div class="shrink-0 w-16 min-h-10 flex items-center justify-center">
-                  <span v-if="item.is_keep === 1" class="thumb-badge">KEEP</span>
+                <div class="shrink-0 w-20 min-h-10 flex items-center justify-center">
+                  <span v-if="item.is_keep === 1" class="rounded px-1.5 py-0.5 text-[11px] font-semibold bg-primary/15 text-primary">
+                    {{ $t('info_panel.dedup.keeping_badge') }}
+                  </span>
                   <PanelActionButton
                     v-else-if="item.can_set_keep !== false"
                     size="small"
                     class="transition-opacity"
                     :class="keepActionClass(item.file_id)"
-                    :title="$t('info_panel.dedup.keep_label')"
-                    :aria-label="$t('info_panel.dedup.keep_label')"
+                    :title="$t('info_panel.dedup.keep_this')"
+                    :aria-label="$t('info_panel.dedup.keep_this')"
                     @click.stop="setKeep(activeGroup.id, item.file_id)"
                   >
-                    {{ $t('info_panel.dedup.keep_label') }}
+                    {{ $t('info_panel.dedup.keep_this') }}
                   </PanelActionButton>
                 </div>
               </div>
@@ -480,6 +486,7 @@ import {
   similarGetOverview,
   similarGetGroup,
   similarSetKeep,
+  similarHasScan,
 } from '@/common/api';
 import { config, libConfig } from '@/common/config';
 import { isOriginalUnavailable, setFileAccessibility } from '@/common/availability';
@@ -500,6 +507,10 @@ const props = defineProps({
   similarScanKey: {
     type: String,
     default: '',
+  },
+  refreshTick: {
+    type: Number,
+    default: 0,
   },
   panelOpen: Boolean,
   similarityThreshold: {
@@ -526,6 +537,9 @@ const emit = defineEmits<{
 const selectedDupIdsByGroup = ref<Map<number, Set<number>>>(new Map());
 const selectedSimilarIdsByGroup = ref<Map<number, Set<number>>>(new Map());
 const isDedupLoading = ref(true);
+const hasStoredResults = ref(false);
+const loadedScopeKey = ref('');
+const isBackgroundScanning = ref(false);
 const activeTab = ref<'duplicates' | 'similar'>(
   config.dedup.activeTab === 'similar' ? 'similar' : 'duplicates',
 );
@@ -668,7 +682,13 @@ function canMergePair(group: any) {
 
 function onMerged(ids: number[], other: any, keepId: number) {
   emit('merged', ids, other, keepId);
-  void sync.refresh();
+  if (showBinary.value) {
+    if (activeGroup.value) applyDeletedFiles(activeGroup.value.id, ids);
+  } else {
+    if (activeSimilarGroup.value) applyDeletedSimilarFiles(activeSimilarGroup.value.id, ids, false);
+    pruneExactGroupsForDeletedIds(ids);
+    void refreshOverview();
+  }
 }
 
 function canSelectForDeletion(item: any): boolean {
@@ -797,6 +817,7 @@ function handleSimilarSelection(fileId: number, preview = false) {
 }
 
 let unlistenAlbumAccessChanged: (() => void) | undefined;
+let unlistenDuplicatesDeleted: (() => void) | undefined;
 const duplicateAccessPending = ref(false);
 const hasUnavailableDuplicates = computed(() => rawGroups.value.some((group: any) =>
   (group.items || []).some((item: any) => item.is_keep !== 1 && item.can_delete && isOriginalUnavailable(item.file))));
@@ -860,19 +881,23 @@ async function fetchSimilarGroups(append = false) {
   if (!append) await refreshSimilarOverview(scopeKey);
   if (scopeKey !== visualScope.value) return;
   if (!append) {
-    selectedSimilarGroupId.value = similarGroups.value[0] ? Number(similarGroups.value[0].id) : null;
-    const firstGroup = similarGroups.value[0];
-    if (firstGroup) {
+    const keepSelected = selectedSimilarGroupId.value !== null
+      && similarGroups.value.some((group: any) => Number(group.id) === selectedSimilarGroupId.value);
+    selectedSimilarGroupId.value = keepSelected
+      ? selectedSimilarGroupId.value
+      : (similarGroups.value[0] ? Number(similarGroups.value[0].id) : null);
+    const activeGroupToLoad = similarGroups.value.find((group: any) => Number(group.id) === selectedSimilarGroupId.value);
+    if (activeGroupToLoad) {
       let detail;
-      try { detail = await similarGetGroup(firstGroup.id, scopeKey); }
+      try { detail = await similarGetGroup(activeGroupToLoad.id, scopeKey); }
       catch (error) {
         console.error('getSimilarGroup error:', error);
         if (scopeKey === visualScope.value) similarError.value = true;
         return;
       }
       if (scopeKey !== visualScope.value) return;
-      Object.assign(firstGroup, detail);
-      selectSimilarDuplicatesByDefault(firstGroup);
+      Object.assign(activeGroupToLoad, detail);
+      selectSimilarDuplicatesByDefault(activeGroupToLoad);
     }
   }
   await hydrateSimilarThumbnails(similarGroups.value, selectedSimilarGroupId.value);
@@ -913,13 +938,13 @@ function resetSimilarResults() {
   similarError.value = false;
 }
 
-async function selectSimilarGroup(group: any) {
+async function selectSimilarGroup(group: any, emitSelection = true) {
   selectedSimilarGroupId.value = Number(group.id);
   try { Object.assign(group, await similarGetGroup(group.id, visualScope.value)); }
   catch (error) { console.error('getSimilarGroup error:', error); similarError.value = true; return; }
   selectSimilarDuplicatesByDefault(group);
   await hydrateSimilarThumbnails(similarGroups.value, selectedSimilarGroupId.value);
-  if (group.representative?.id) emit('select-file', group.representative.id);
+  if (emitSelection && group.representative?.id) emit('select-file', group.representative.id);
 }
 
 function selectDuplicateGroup(group: any) {
@@ -945,7 +970,7 @@ function scrollSelectedDuplicateGroupIntoView(groupId: number) {
   }
 }
 
-async function setKeep(groupId: number, fileId: number) {
+async function setKeep(groupId: number, fileId: number, emitSelection = true) {
   await dedupSetKeep(groupId, fileId);
   const groupIndex = rawGroups.value.findIndex((group: any) => Number(group.id) === groupId);
   if (groupIndex < 0) return;
@@ -979,11 +1004,13 @@ async function setKeep(groupId: number, fileId: number) {
   selectedIds.delete(fileId);
   const previousKeep = items.find((item: any) => Number(item.file_id) === previousKeepId);
   if (previousKeepId !== fileId && canSelectForDeletion(previousKeep)) selectedIds.add(previousKeepId);
-  const keep = items.find((item: any) => Number(item.file_id) === fileId);
-  handleDuplicateSelection(keep ?? { file_id: fileId });
+  if (emitSelection) {
+    const keep = items.find((item: any) => Number(item.file_id) === fileId);
+    handleDuplicateSelection(keep ?? { file_id: fileId });
+  }
 }
 
-async function setSimilarKeep(groupId: number, fileId: number) {
+async function setSimilarKeep(groupId: number, fileId: number, emitSelection = true) {
   const scopeKey = visualScope.value;
   await similarSetKeep(groupId, fileId, scopeKey);
   const detail = await similarGetGroup(groupId, scopeKey);
@@ -1010,7 +1037,7 @@ async function setSimilarKeep(groupId: number, fileId: number) {
   const selected = getSimilarSelectedSet(groupId);
   selected.delete(fileId);
   if (previousKeepId > 0 && previousKeepId !== fileId) selected.add(previousKeepId);
-  emit('select-file', fileId);
+  if (emitSelection) emit('select-file', fileId);
 }
 
 function selectGroupDuplicates(groupId: number, keepFileId: number) {
@@ -1099,7 +1126,44 @@ function applyDeletedFiles(groupId: number, deletedFileIds: number[]) {
   emitDedupStatuses();
 }
 
-function applyDeletedSimilarFiles(groupId: number, deletedFileIds: number[]) {
+function pruneExactGroupsForDeletedIds(deletedFileIds: number[]) {
+  if (!deletedFileIds.length || !rawGroups.value.length) return;
+  const deleted = new Set(deletedFileIds.map(Number));
+  let changed = false;
+  const nextGroups: any[] = [];
+  for (const group of rawGroups.value) {
+    const oldItems = Array.isArray(group.items) ? group.items : [];
+    const remaining = oldItems.filter((item: any) => !deleted.has(Number(item.file_id)));
+    if (remaining.length === oldItems.length) {
+      nextGroups.push(group);
+      continue;
+    }
+    changed = true;
+    const groupId = Number(group.id);
+    const selectedIds = selectedDupIdsByGroup.value.get(groupId);
+    deleted.forEach(id => selectedIds?.delete(id));
+    if (remaining.length <= 1) {
+      selectedDupIdsByGroup.value.delete(groupId);
+      if (selectedGroupId.value === groupId) selectedGroupId.value = null;
+      continue;
+    }
+    const fileSize = Number(group.file_size || 0);
+    nextGroups.push({
+      ...group,
+      items: remaining,
+      file_count: remaining.length,
+      total_size: remaining.length * fileSize,
+    });
+  }
+  if (!changed) return;
+  rawGroups.value = nextGroups;
+  if (selectedGroupId.value === null && rawGroups.value.length > 0) {
+    selectedGroupId.value = Number(rawGroups.value[0].id);
+  }
+  emitDedupStatuses();
+}
+
+function applyDeletedSimilarFiles(groupId: number, deletedFileIds: number[], emitSelection = true) {
   if (deletedFileIds.length === 0) return;
   const index = similarGroups.value.findIndex((group: any) => Number(group.id) === groupId);
   if (index < 0) return;
@@ -1117,7 +1181,8 @@ function applyDeletedSimilarFiles(groupId: number, deletedFileIds: number[]) {
     if (selectedSimilarGroupId.value === groupId) {
       const next = similarGroups.value[index] || similarGroups.value[index - 1];
       selectedSimilarGroupId.value = next ? Number(next.id) : null;
-      if (next) void selectSimilarGroup(next);
+      if (next) void selectSimilarGroup(next, emitSelection);
+      else if (similarTotalGroups.value > 0) void fetchSimilarGroups(false);
     }
     return;
   }
@@ -1369,55 +1434,162 @@ async function settled(status: () => Promise<any>, current: () => boolean, visua
   return value;
 }
 
-const sync = duplicateSync(async (current: () => boolean) => {
-  const key = props.similarScanKey;
-  isDedupLoading.value = true;
+async function hydrateStoredSummary(key: string, current: () => boolean) {
+  const [overview, copies] = await Promise.all([
+    dedupGetOverview(),
+    similarListGroups(key + '|exact', 1, 0),
+  ]);
+  if (!current() || props.similarScanKey !== key) return;
+  copyCount.value = Number(copies?.total || 0);
+  if (overview) {
+    totalGroupCount.value = Number(overview.total_groups || 0);
+    totalDuplicateFileCount.value = Number(overview.total_files || 0);
+    totalReclaimableBytes.value = Number(overview.total_reclaimable_bytes || 0);
+    pairMatchIds.value = overview.pair_match_ids || [];
+  } else {
+    totalGroupCount.value = 0;
+    totalDuplicateFileCount.value = 0;
+    totalReclaimableBytes.value = 0;
+    pairMatchIds.value = [];
+  }
+  hasStoredResults.value = true;
+  loadedScopeKey.value = key;
   dedupScanError.value = false;
-  similarLoading.value = false;
-  selectedDupIdsByGroup.value.clear();
-  rawGroups.value = [];
-  pairMatchIds.value = [];
-  emitDedupStatuses();
-  selectedGroupId.value = null;
-  resetSimilarResults();
-  copyCount.value = 0;
-  await settled(dedupGetScanStatus, current);
-  await settled(similarGetScanStatus, current);
-  if (!current()) return;
-  await dedupStartScan(props.dedupQueryParams, null, null, keepRules.value);
-  const binary = await settled(dedupGetScanStatus, current);
-  if (!current()) return;
-  if (binary.state !== 'finished') throw new Error('Duplicate scan failed');
-  skippedCloudOnlyCount.value = Number(binary.skipped || 0);
-  totalGroupCount.value = Number(binary.groups || 0);
-  similarLoading.value = true;
-  similarStatus.value = { phase: 'preparing', current: 0, total: 0 };
-  await similarStartScan(key, 0, props.similarityThreshold, props.dedupQueryParams, null, null, keepRules.value);
-  const visual = await settled(similarGetScanStatus, current, true);
-  if (!current()) return;
-  if (visual.state !== 'finished' || visual.scopeKey !== key) throw new Error('Visual scan failed');
-  const copies = await similarListGroups(key + '|exact', 1, 0);
-  if (!current()) return;
-  copyCount.value = Number(copies.total);
+  similarError.value = false;
   isDedupLoading.value = false;
   similarLoading.value = false;
-  await loadReview();
+  emitDedupStatuses();
+}
+
+let forceRescan = false;
+
+const sync = duplicateSync(async (current: () => boolean) => {
+  const key = props.similarScanKey;
+  if (!key) return;
+  const shouldRescan = forceRescan;
+  forceRescan = false;
+  const sameScope = loadedScopeKey.value === key && hasStoredResults.value;
+
+  if (!shouldRescan) {
+    await settled(dedupGetScanStatus, current);
+    await settled(similarGetScanStatus, current);
+    if (!current() || props.similarScanKey !== key) return;
+    if (await similarHasScan(key)) {
+      await hydrateStoredSummary(key, current);
+      if (!current() || props.similarScanKey !== key) return;
+      await loadReview();
+      return;
+    }
+  }
+
+  const background = sameScope;
+  if (background) {
+    isBackgroundScanning.value = true;
+  } else {
+    isDedupLoading.value = true;
+    dedupScanError.value = false;
+    similarLoading.value = false;
+    selectedDupIdsByGroup.value.clear();
+    rawGroups.value = [];
+    pairMatchIds.value = [];
+    emitDedupStatuses();
+    selectedGroupId.value = null;
+    resetSimilarResults();
+    copyCount.value = 0;
+  }
+  try {
+    await settled(dedupGetScanStatus, current);
+    await settled(similarGetScanStatus, current);
+    if (!current() || props.similarScanKey !== key) return;
+    await dedupStartScan(props.dedupQueryParams, null, null, keepRules.value);
+    const binary = await settled(dedupGetScanStatus, current);
+    if (!current() || props.similarScanKey !== key) return;
+    if (binary.state !== 'finished') throw new Error('Duplicate scan failed');
+    if (!background) {
+      skippedCloudOnlyCount.value = Number(binary.skipped || 0);
+      totalGroupCount.value = Number(binary.groups || 0);
+      similarLoading.value = true;
+      similarStatus.value = { phase: 'preparing', current: 0, total: 0 };
+    }
+    await similarStartScan(key, 0, props.similarityThreshold, props.dedupQueryParams, null, null, keepRules.value);
+    const visual = await settled(similarGetScanStatus, current, !background);
+    if (!current() || props.similarScanKey !== key) return;
+    if (visual.state !== 'finished' || visual.scopeKey !== key) throw new Error('Visual scan failed');
+    const copies = await similarListGroups(key + '|exact', 1, 0);
+    if (!current() || props.similarScanKey !== key) return;
+    skippedCloudOnlyCount.value = Number(binary.skipped || 0);
+    copyCount.value = Number(copies.total || 0);
+    totalGroupCount.value = Number(binary.groups || 0);
+    hasStoredResults.value = true;
+    loadedScopeKey.value = key;
+    dedupScanError.value = false;
+    similarError.value = false;
+    isDedupLoading.value = false;
+    similarLoading.value = false;
+    await refreshOverview();
+    if (!current() || props.similarScanKey !== key) return;
+    await loadReview();
+  } finally {
+    isBackgroundScanning.value = false;
+  }
 }, (error: unknown) => {
   console.error('Duplicate sync failed', error);
-  showDedupScanError();
+  if (!hasStoredResults.value) showDedupScanError();
 });
 
-// Startup also schedules import analysis. Let its completion trigger the
-// first pass, with a fallback for a long backlog or a library switch.
-let startupTimer: ReturnType<typeof setTimeout> | undefined;
-watch(() => props.similarScanKey, () => {
-  clearTimeout(startupTimer);
+function ensureLoaded() {
   void sync.refresh();
+}
+
+function rescan() {
+  forceRescan = true;
+  void sync.refresh();
+}
+
+async function handleDuplicatesDeleted(payload: {
+  libraryId?: string;
+  fileIds?: number[];
+  affectedExact?: boolean;
+  affectedSimilar?: boolean;
+}) {
+  if (!payload || (payload.libraryId && payload.libraryId !== libConfig._libraryId)) return;
+  if (!payload.affectedExact && !payload.affectedSimilar) return;
+  if (!hasStoredResults.value) return;
+  const key = props.similarScanKey;
+  if (payload.affectedExact) {
+    if (props.panelOpen && showBinary.value) {
+      await fetchGroups();
+    } else {
+      await refreshOverview();
+    }
+  }
+  if (payload.affectedSimilar) {
+    if (key !== props.similarScanKey) return;
+    try {
+      const copies = await similarListGroups(key + '|exact', 1, 0);
+      if (key !== props.similarScanKey) return;
+      copyCount.value = Number(copies?.total || 0);
+    } catch (error) {
+      console.error('Failed to refresh copy count after deletion:', error);
+    }
+    if (props.panelOpen && !showBinary.value) {
+      await fetchSimilarGroups(false);
+    }
+  }
+}
+
+watch(() => props.similarScanKey, () => {
+  hasStoredResults.value = false;
+  loadedScopeKey.value = '';
+  ensureLoaded();
+});
+watch(() => props.refreshTick, () => {
+  rescan();
 });
 watch([() => props.panelOpen, activeTab, showBinary], () => {
   resetSimilarResults();
   void loadReview();
-}, { flush: 'sync' });
+});
 
 watch(selectedGroupId, async (groupId, prevGroupId) => {
   if (!groupId || groupId === prevGroupId) return;
@@ -1452,13 +1624,16 @@ onMounted(async () => {
       await hydrateGroupThumbnails(rawGroups.value, selectedGroupId.value);
     }
   });
-  startupTimer = setTimeout(sync.refresh, 4000);
+  unlistenDuplicatesDeleted = await listen('duplicates-deleted', (event: any) => {
+    void handleDuplicatesDeleted(event.payload);
+  });
+  ensureLoaded();
 });
 
 onUnmounted(() => {
-  clearTimeout(startupTimer);
   sync.stop();
   unlistenAlbumAccessChanged?.();
+  unlistenDuplicatesDeleted?.();
   stopDraggingDuplicateSplitter();
 });
 

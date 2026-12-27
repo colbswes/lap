@@ -2604,6 +2604,14 @@ pub fn start_folder_mtime_sync(app_handle: tauri::AppHandle) {
                 for task in tasks {
                     schedule_synced_file_processing(app_handle.clone(), task);
                 }
+                if result.deleted_file_count > 0 || result.deleted_folder_count > 0 {
+                    if let Ok(impact) = crate::t_dedup::repair_orphaned_duplicate_groups()
+                        && impact.any()
+                    {
+                        let library_id = crate::t_config::current_library_id().unwrap_or_default();
+                        crate::t_dedup::emit_duplicates_deleted(&app_handle, &library_id, &[], impact);
+                    }
+                }
                 if result.dirty_folder_count > 0 || result.new_folder_count > 0 {
                     let _ = app_handle.emit("library-folder-sync-finished", &result);
                     let _ = app_handle.emit("library-total-refreshed", ());
@@ -5333,7 +5341,7 @@ mod import_file_concurrency_tests {
                 assert_eq!(fs::read(&companion_xmp).unwrap(), b"companion metadata");
                 assert!(AFile::get_file_info(companion.id.unwrap()).unwrap().is_some());
                 let companion_id = companion.id.unwrap();
-                let retried = crate::t_cmds::delete_file_permanently(companion_id, companion_path, true).unwrap();
+                let retried = crate::t_cmds::delete_file_group(companion_id, companion_path, true, true).unwrap();
                 assert_eq!(retried.failed_count, 0);
                 assert_eq!(retried.deleted_file_ids, [companion_id]);
                 assert!(!Path::new(companion_path).exists());

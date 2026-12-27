@@ -274,7 +274,8 @@ fn scan_and_hash_files(
 
                         tx.execute(
                             "INSERT OR REPLACE INTO file_hashes (file_id, hash, file_size, mtime, computed_at)
-                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                             SELECT ?1, ?2, ?3, ?4, ?5
+                             WHERE EXISTS (SELECT 1 FROM afiles WHERE id = ?1)",
                             params![file.id.unwrap(), hash, file.size, mtime, now],
                         ).map_err(|e| e.to_string())?;
                     }
@@ -1766,6 +1767,380 @@ pub fn delete(request: DedupDeleteRequest) -> Result<DedupDeleteResult, String> 
     })
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateDeleteImpact {
+    pub affected_exact: bool,
+    pub affected_similar: bool,
+}
+
+impl DuplicateDeleteImpact {
+    pub fn any(self) -> bool {
+        self.affected_exact || self.affected_similar
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.affected_exact |= other.affected_exact;
+        self.affected_similar |= other.affected_similar;
+    }
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+        params![table],
+        |row| row.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        params![table, column],
+        |row| row.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Checks whether any of `ids` currently belong to stored exact or similar
+/// duplicate sets. Uses the indexed `file_id` columns and skips missing tables
+/// in minimal unit-test schemas.
+pub(crate) fn check_deleted_duplicate_impact(
+    conn: &Connection,
+    ids: &[i64],
+) -> Result<DuplicateDeleteImpact, String> {
+    if ids.is_empty() {
+        return Ok(DuplicateDeleteImpact::default());
+    }
+    let ids_json = serde_json::to_string(ids).map_err(|e| e.to_string())?;
+    let mut impact = DuplicateDeleteImpact::default();
+
+    if table_exists(conn, "duplicate_group_items")? {
+        impact.affected_exact = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM duplicate_group_items
+                    WHERE file_id IN (SELECT value FROM json_each(?1))
+                )",
+                params![&ids_json],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    if !impact.affected_exact && table_exists(conn, "dedup_component_matches")? {
+        impact.affected_exact = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM dedup_component_matches
+                    WHERE file_id IN (SELECT value FROM json_each(?1))
+                )",
+                params![&ids_json],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    if table_exists(conn, "similarity_group_items")? {
+        impact.affected_similar = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM similarity_group_items
+                    WHERE file_id IN (SELECT value FROM json_each(?1))
+                )",
+                params![&ids_json],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(impact)
+}
+
+/// Repairs stored exact and/or similar duplicate groups after rows have been
+/// removed from `afiles` (and cascaded out of item tables). Does nothing when
+/// `!impact.any()`.
+pub(crate) fn repair_duplicate_groups_on(
+    conn: &Connection,
+    impact: DuplicateDeleteImpact,
+) -> Result<(), String> {
+    if !impact.any() {
+        return Ok(());
+    }
+
+    if impact.affected_exact && table_exists(conn, "duplicate_group_items")? {
+        conn.execute(
+            "DELETE FROM duplicate_group_items
+             WHERE group_id IN (
+                 SELECT group_id FROM duplicate_group_items
+                 GROUP BY group_id HAVING COUNT(*) < 2
+             )",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        if table_exists(conn, "duplicate_groups")? {
+            conn.execute(
+                "DELETE FROM duplicate_groups
+                 WHERE id NOT IN (SELECT DISTINCT group_id FROM duplicate_group_items)",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let order = if table_has_column(conn, "duplicate_group_items", "score")? {
+            "score DESC, file_id ASC"
+        } else {
+            "file_id ASC"
+        };
+        conn.execute(
+            &format!(
+                "UPDATE duplicate_group_items
+                 SET is_keep = 1
+                 WHERE (group_id, file_id) IN (
+                     SELECT group_id, file_id FROM (
+                         SELECT group_id, file_id,
+                                ROW_NUMBER() OVER (PARTITION BY group_id ORDER BY {order}) AS rn
+                         FROM duplicate_group_items
+                         WHERE group_id IN (
+                             SELECT group_id FROM duplicate_group_items
+                             GROUP BY group_id HAVING MAX(is_keep) = 0
+                         )
+                     ) WHERE rn = 1
+                 )"
+            ),
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        if table_exists(conn, "duplicate_groups")?
+            && table_has_column(conn, "duplicate_groups", "file_count")?
+            && table_has_column(conn, "duplicate_groups", "total_size")?
+        {
+            conn.execute(
+                "UPDATE duplicate_groups
+                 SET file_count = (SELECT COUNT(*) FROM duplicate_group_items WHERE group_id = duplicate_groups.id),
+                     total_size = file_size * (SELECT COUNT(*) FROM duplicate_group_items WHERE group_id = duplicate_groups.id)",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+
+    if impact.affected_similar && table_exists(conn, "similarity_group_items")? {
+        conn.execute(
+            "DELETE FROM similarity_group_items
+             WHERE group_id IN (
+                 SELECT group_id FROM similarity_group_items
+                 GROUP BY group_id HAVING COUNT(*) < 2
+             )",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        if table_exists(conn, "similarity_groups")? {
+            conn.execute(
+                "DELETE FROM similarity_groups
+                 WHERE id NOT IN (SELECT DISTINCT group_id FROM similarity_group_items)",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let order = if table_has_column(conn, "similarity_group_items", "score")? {
+            "score DESC, file_id ASC"
+        } else {
+            "file_id ASC"
+        };
+        conn.execute(
+            &format!(
+                "UPDATE similarity_group_items
+                 SET is_keep = 1
+                 WHERE (group_id, file_id) IN (
+                     SELECT group_id, file_id FROM (
+                         SELECT group_id, file_id,
+                                ROW_NUMBER() OVER (PARTITION BY group_id ORDER BY {order}) AS rn
+                         FROM similarity_group_items
+                         WHERE group_id IN (
+                             SELECT group_id FROM similarity_group_items
+                             GROUP BY group_id HAVING MAX(is_keep) = 0
+                         )
+                     ) WHERE rn = 1
+                 )"
+            ),
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        if table_exists(conn, "similarity_groups")? {
+            if table_has_column(conn, "similarity_groups", "file_count")? {
+                conn.execute(
+                    "UPDATE similarity_groups
+                     SET file_count = (SELECT COUNT(*) FROM similarity_group_items WHERE group_id = similarity_groups.id)",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if table_has_column(conn, "similarity_groups", "representative_file_id")? {
+                conn.execute(
+                    &format!(
+                        "UPDATE similarity_groups
+                         SET representative_file_id = COALESCE(
+                             (SELECT file_id FROM similarity_group_items
+                              WHERE group_id = similarity_groups.id
+                              ORDER BY is_keep DESC, {order} LIMIT 1),
+                             representative_file_id
+                         )"
+                    ),
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        if table_exists(conn, "similarity_scans")?
+            && table_has_column(conn, "similarity_scans", "group_count")?
+        {
+            conn.execute(
+                "UPDATE similarity_scans
+                 SET group_count = (SELECT COUNT(*) FROM similarity_groups WHERE scan_id = similarity_scans.id)",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Detects and repairs any exact or similar groups invalidated by bulk folder
+/// or album removals. Returns which result sets were actually affected.
+pub(crate) fn repair_orphaned_duplicate_groups_on(
+    conn: &Connection,
+) -> Result<DuplicateDeleteImpact, String> {
+    let mut impact = DuplicateDeleteImpact::default();
+
+    if table_exists(conn, "duplicate_groups")? && table_exists(conn, "duplicate_group_items")? {
+        let has_count = table_has_column(conn, "duplicate_groups", "file_count")?;
+        let stale_count_sql = if has_count {
+            "OR g.file_count != (SELECT COUNT(*) FROM duplicate_group_items i WHERE i.group_id = g.id)"
+        } else {
+            ""
+        };
+        impact.affected_exact = conn
+            .query_row(
+                &format!(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM duplicate_groups g
+                        WHERE (SELECT COUNT(*) FROM duplicate_group_items i WHERE i.group_id = g.id) < 2
+                           OR NOT EXISTS(SELECT 1 FROM duplicate_group_items i WHERE i.group_id = g.id AND i.is_keep = 1)
+                           {stale_count_sql}
+                    )"
+                ),
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+    }
+
+    if table_exists(conn, "similarity_groups")? && table_exists(conn, "similarity_group_items")? {
+        let has_count = table_has_column(conn, "similarity_groups", "file_count")?;
+        let has_rep = table_has_column(conn, "similarity_groups", "representative_file_id")?;
+        let stale_count_sql = if has_count {
+            "OR g.file_count != (SELECT COUNT(*) FROM similarity_group_items i WHERE i.group_id = g.id)"
+        } else {
+            ""
+        };
+        let stale_rep_sql = if has_rep {
+            "OR NOT EXISTS(SELECT 1 FROM similarity_group_items i WHERE i.group_id = g.id AND i.file_id = g.representative_file_id)"
+        } else {
+            ""
+        };
+        impact.affected_similar = conn
+            .query_row(
+                &format!(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM similarity_groups g
+                        WHERE (SELECT COUNT(*) FROM similarity_group_items i WHERE i.group_id = g.id) < 2
+                           OR NOT EXISTS(SELECT 1 FROM similarity_group_items i WHERE i.group_id = g.id AND i.is_keep = 1)
+                           {stale_count_sql}
+                           {stale_rep_sql}
+                    )"
+                ),
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+    }
+
+    if impact.any() {
+        repair_duplicate_groups_on(conn, impact)?;
+    }
+    Ok(impact)
+}
+
+pub(crate) fn repair_orphaned_duplicate_groups() -> Result<DuplicateDeleteImpact, String> {
+    let mut conn = get_db_conn()?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let impact = repair_orphaned_duplicate_groups_on(&tx)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(impact)
+}
+
+/// Transfers any visual/similar group membership from a discarded byte-identical
+/// duplicate onto the surviving `keep_id` before deleting `other_id`.
+pub(crate) fn transfer_similarity_membership_on(
+    conn: &Connection,
+    keep_id: i64,
+    other_id: i64,
+) -> Result<(), String> {
+    if !table_exists(conn, "similarity_group_items")? {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE similarity_group_items
+         SET file_id = ?1
+         WHERE file_id = ?2
+           AND NOT EXISTS (
+               SELECT 1 FROM similarity_group_items existing
+               WHERE existing.group_id = similarity_group_items.group_id
+                 AND existing.file_id = ?1
+           )",
+        params![keep_id, other_id],
+    )
+    .map_err(|e| e.to_string())?;
+    if table_exists(conn, "similarity_groups")?
+        && table_has_column(conn, "similarity_groups", "representative_file_id")?
+    {
+        conn.execute(
+            "UPDATE similarity_groups
+             SET representative_file_id = ?1
+             WHERE representative_file_id = ?2",
+            params![keep_id, other_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn emit_duplicates_deleted(
+    app: &tauri::AppHandle,
+    library_id: &str,
+    file_ids: &[i64],
+    impact: DuplicateDeleteImpact,
+) {
+    if !impact.any() {
+        return;
+    }
+    let _ = app.emit(
+        "duplicates-deleted",
+        serde_json::json!({
+            "libraryId": library_id,
+            "fileIds": file_ids,
+            "affectedExact": impact.affected_exact,
+            "affectedSimilar": impact.affected_similar,
+        }),
+    );
+}
+
 #[cfg(test)]
 mod keep_rules_tests {
     use super::*;
@@ -2473,5 +2848,109 @@ mod keep_rules_tests {
             }
             println!("PASS {}", case.name);
         }
+    }
+
+    #[test]
+    fn delete_impact_is_empty_for_unmatched_files_and_repairs_only_matched_groups() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE afiles(id INTEGER PRIMARY KEY);
+             INSERT INTO afiles VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9);
+             CREATE TABLE duplicate_groups(id INTEGER PRIMARY KEY, hash TEXT, file_size INTEGER,
+                 file_count INTEGER, total_size INTEGER, updated_at INTEGER);
+             CREATE TABLE duplicate_group_items(group_id INTEGER REFERENCES duplicate_groups(id) ON DELETE CASCADE,
+                 file_id INTEGER REFERENCES afiles(id) ON DELETE CASCADE, is_keep INTEGER, score REAL);
+             CREATE TABLE similarity_scans(id INTEGER PRIMARY KEY, scope_key TEXT, group_count INTEGER);
+             CREATE TABLE similarity_groups(id INTEGER PRIMARY KEY, scan_id INTEGER REFERENCES similarity_scans(id) ON DELETE CASCADE,
+                 representative_file_id INTEGER, file_count INTEGER);
+             CREATE TABLE similarity_group_items(group_id INTEGER REFERENCES similarity_groups(id) ON DELETE CASCADE,
+                 file_id INTEGER REFERENCES afiles(id) ON DELETE CASCADE, score REAL, is_keep INTEGER);
+             INSERT INTO duplicate_groups VALUES (1,'h1',100,2,200,0),(2,'h2',50,3,150,0);
+             INSERT INTO duplicate_group_items VALUES (1,1,1,2.0),(1,2,0,1.0),(2,3,1,3.0),(2,4,0,2.0),(2,5,0,1.0);
+             INSERT INTO similarity_scans VALUES (1,'lib|exact',1),(2,'lib',1);
+             INSERT INTO similarity_groups VALUES (10,1,6,2),(11,2,7,3);
+             INSERT INTO similarity_group_items VALUES (10,6,0.99,1),(10,7,0.99,0),(11,7,0.95,1),(11,8,0.94,0),(11,9,0.93,0);",
+        ).unwrap();
+
+        // Deleting an unrelated file (not in any match) has zero impact.
+        conn.execute("INSERT INTO afiles VALUES (99)", []).unwrap();
+        let none = check_deleted_duplicate_impact(&conn, &[99]).unwrap();
+        assert_eq!(none, DuplicateDeleteImpact { affected_exact: false, affected_similar: false });
+        conn.execute("DELETE FROM afiles WHERE id = 99", []).unwrap();
+        assert_eq!(
+            repair_orphaned_duplicate_groups_on(&conn).unwrap(),
+            DuplicateDeleteImpact { affected_exact: false, affected_similar: false }
+        );
+
+        // Deleting file 2 dissolves 2-item exact group 1 without touching similarity groups.
+        let impact = check_deleted_duplicate_impact(&conn, &[2]).unwrap();
+        assert_eq!(impact, DuplicateDeleteImpact { affected_exact: true, affected_similar: false });
+        conn.execute("DELETE FROM afiles WHERE id = 2", []).unwrap();
+        repair_duplicate_groups_on(&conn, impact).unwrap();
+        let remaining_exact_groups: Vec<i64> = conn
+            .prepare("SELECT id FROM duplicate_groups ORDER BY id").unwrap()
+            .query_map([], |r| r.get(0)).unwrap()
+            .collect::<Result<_, _>>().unwrap();
+        assert_eq!(remaining_exact_groups, vec![2]);
+
+        // Deleting keeper 3 from 3-item exact group 2 promotes 4 and updates counts.
+        let impact = check_deleted_duplicate_impact(&conn, &[3]).unwrap();
+        assert!(impact.affected_exact);
+        conn.execute("DELETE FROM afiles WHERE id = 3", []).unwrap();
+        repair_duplicate_groups_on(&conn, impact).unwrap();
+        let (fc, ts): (i64, i64) = conn
+            .query_row("SELECT file_count, total_size FROM duplicate_groups WHERE id = 2", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((fc, ts), (2, 100));
+        let new_keep: i64 = conn
+            .query_row("SELECT file_id FROM duplicate_group_items WHERE group_id = 2 AND is_keep = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(new_keep, 4);
+
+        // Deleting file 7 dissolves 2-item similarity group 10 and promotes 8 in 3-item group 11.
+        let impact = check_deleted_duplicate_impact(&conn, &[7]).unwrap();
+        assert_eq!(impact, DuplicateDeleteImpact { affected_exact: false, affected_similar: true });
+        conn.execute("DELETE FROM afiles WHERE id = 7", []).unwrap();
+        repair_duplicate_groups_on(&conn, impact).unwrap();
+        let scan_counts: Vec<(i64, i64)> = conn
+            .prepare("SELECT id, group_count FROM similarity_scans ORDER BY id").unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+            .collect::<Result<_, _>>().unwrap();
+        assert_eq!(scan_counts, vec![(1, 0), (2, 1)]);
+        let (rep, sfc): (i64, i64) = conn
+            .query_row("SELECT representative_file_id, file_count FROM similarity_groups WHERE id = 11", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((rep, sfc), (8, 2));
+        let sim_keep: i64 = conn
+            .query_row("SELECT file_id FROM similarity_group_items WHERE group_id = 11 AND is_keep = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sim_keep, 8);
+    }
+
+    #[test]
+    fn binary_merge_transfer_preserves_visual_group_membership() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE afiles(id INTEGER PRIMARY KEY);
+             INSERT INTO afiles VALUES (1),(2),(3);
+             CREATE TABLE similarity_groups(id INTEGER PRIMARY KEY, representative_file_id INTEGER, file_count INTEGER);
+             CREATE TABLE similarity_group_items(group_id INTEGER, file_id INTEGER REFERENCES afiles(id) ON DELETE CASCADE,
+                 score REAL, is_keep INTEGER, PRIMARY KEY(group_id, file_id));
+             INSERT INTO similarity_groups VALUES (10, 1, 2);
+             INSERT INTO similarity_group_items VALUES (10, 1, 0.99, 1), (10, 3, 0.99, 0);",
+        ).unwrap();
+        transfer_similarity_membership_on(&conn, 2, 1).unwrap();
+        conn.execute("DELETE FROM afiles WHERE id = 1", []).unwrap();
+        let rep: i64 = conn
+            .query_row("SELECT representative_file_id FROM similarity_groups WHERE id = 10", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rep, 2);
+        let members: Vec<i64> = conn
+            .prepare("SELECT file_id FROM similarity_group_items WHERE group_id = 10 ORDER BY file_id").unwrap()
+            .query_map([], |r| r.get(0)).unwrap()
+            .collect::<Result<_, _>>().unwrap();
+        assert_eq!(members, vec![2, 3]);
     }
 }
