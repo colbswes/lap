@@ -429,6 +429,7 @@ import {
 } from '@/common/icons';
 import { SIDEBAR } from '@/common/constants';
 import { isAlbumHidden as isHiddenAlbumId } from '@/common/hiddenAlbums';
+import { requestAutoAnalyze } from '@/common/autoAnalyze';
 
 const props = withDefaults(defineProps<{
   selectionSource: SelectionSource;
@@ -1414,11 +1415,17 @@ const handleRootRenamed = (payload: { albumId: number; newPath: string }) => {
 };
 
 async function createAndIndexAlbum(path: string, name: string, description: string,
-  filters: { fileTypes: number; smallImageFilter: number; excludedFolders: string[] }) {
+  filters: { fileTypes: number; smallImageFilter: number; excludedFolders: string[] },
+  options: { scanFlags?: number; hideFromLibrary?: boolean } = {}) {
   const libraryId = libConfig._libraryId;
-  const album = await addAlbum(path, name, description, filters);
+  const scanFlags = options.scanFlags ?? 3;
+  const album = await addAlbum(path, name, description, { ...filters, scanFlags });
   if (!album) throw new Error('Could not create album');
   if (libraryId !== libConfig._libraryId) return album;
+  if (options.hideFromLibrary) {
+    // Mark hidden before indexing starts so files never momentarily appear in main Library views.
+    await libConfig.setAlbumHidden(Number(album.id), true);
+  }
   config.leftPanel.show = true;
   albums.value.push(album);
   await clickAlbum(album);
@@ -1430,16 +1437,20 @@ async function createAndIndexAlbum(path: string, name: string, description: stri
 
 /// edit album information or add new album
 const clickEditAlbum = async (folderPathParam: string, newName: string, newDescription: string, isNew: boolean,
-  filters: { fileTypes: number; smallImageFilter: number; excludedFolders: string[] }, filtersChanged: boolean) => {
+  filters: { fileTypes: number; smallImageFilter: number; excludedFolders: string[] }, filtersChanged: boolean,
+  options: { scanFlags?: number; hideFromLibrary?: boolean } = {}) => {
   if (albumEditBusy.value) return;
   albumEditBusy.value = true;
   let interruptedScan: { id: number; libraryId: string; position: number; status: number; paused: boolean } | null = null;
   try {
     if (isNew) {
-      await createAndIndexAlbum(folderPathParam, newName, newDescription, filters);
+      await createAndIndexAlbum(folderPathParam, newName, newDescription, filters, options);
       showAlbumEdit.value = false;
     } else {
       const current = editingAlbum.value;
+      const previousScanFlags = Number(current?.scan_flags ?? 3);
+      const nextScanFlags = options.scanFlags ?? previousScanFlags;
+      const scanEnabledNewly = ((nextScanFlags & ~previousScanFlags) !== 0);
       const scopeChanged = current?.file_types !== filters.fileTypes
         || Number(current?.small_image_filter || 0) !== filters.smallImageFilter
         || JSON.stringify([...(current?.excluded_folders || [])].sort()) !== JSON.stringify(filters.excludedFolders);
@@ -1452,10 +1463,17 @@ const clickEditAlbum = async (folderPathParam: string, newName: string, newDescr
         };
         await clickCancelIndexAlbum(id);
       }
-      const result = await editAlbum(editingAlbumId.value, newName, newDescription, filters);
+      const result = await editAlbum(editingAlbumId.value, newName, newDescription, { ...filters, scanFlags: nextScanFlags });
       if (!result) throw new Error('Could not save album');
       if (current) Object.assign(current, { name: newName, description: newDescription,
-        file_types: filters.fileTypes, small_image_filter: filters.smallImageFilter, excluded_folders: filters.excludedFolders });
+        file_types: filters.fileTypes, small_image_filter: filters.smallImageFilter,
+        excluded_folders: filters.excludedFolders, scan_flags: nextScanFlags });
+      const wasHidden = isAlbumHidden(editingAlbumId.value);
+      const nextHidden = options.hideFromLibrary ?? wasHidden;
+      const visibilityChanged = nextHidden !== wasHidden;
+      if (visibilityChanged) {
+        await libConfig.setAlbumHidden(editingAlbumId.value, nextHidden);
+      }
       if (scopeChanged && current && selection.albumId.value === current.id) clickAlbum(current);
       showAlbumEdit.value = false;
       await tauriEmit('album-updated', { albumId: editingAlbumId.value, name: newName, description: newDescription, filtersChanged });
@@ -1464,8 +1482,11 @@ const clickEditAlbum = async (folderPathParam: string, newName: string, newDescr
         await tauriEmit('albums-refreshed', { albums: await getAllAlbums(), refreshFolders: true });
         await refreshAlbumVisibleCounts();
         await tauriEmit('library-total-refreshed');
+      } else if (visibilityChanged) {
+        await tauriEmit('library-total-refreshed', { source: 'album-visibility' });
       }
       if (scopeChanged) await clickIndexAlbum(editingAlbumId.value);
+      else if (scanEnabledNewly) requestAutoAnalyze();
     }
   } catch (error) {
     console.error('Saving album failed:', error);

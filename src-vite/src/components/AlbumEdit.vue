@@ -14,7 +14,7 @@
         {{ $t(`album.edit.tab_${tab}`) }}
       </button>
     </div>
-    <section v-show="activeTab === 'general'" class="space-y-2 select-none">
+    <section v-show="activeTab === 'general'" class="space-y-2 max-h-[65vh] overflow-y-auto pr-1 select-none">
 
       <!-- General Information -->
       <div class="rounded-box p-2 space-y-2 bg-base-300/30 border border-base-content/5 shadow-sm">
@@ -91,6 +91,36 @@
             <div class="h-6 flex items-center text-[12px] text-base-content/70">{{ modifiedAt }}</div>
           </template>
         </div>
+      </div>
+
+      <!-- Library & Scans -->
+      <div v-if="selectedFolder !== ''" class="rounded-box p-2 space-y-2 bg-base-300/30 border border-base-content/5 shadow-sm">
+        <div class="flex items-center gap-2 text-base-content/30">
+          <span class="font-bold uppercase text-[10px] tracking-widest">{{ $t('album.edit.section_library_scans') }}</span>
+        </div>
+        <fieldset :disabled="busy" class="space-y-2 px-1 text-xs">
+          <label class="flex items-start gap-2 cursor-pointer">
+            <input v-model="hideFromLibrary" type="checkbox" class="checkbox checkbox-primary checkbox-xs mt-0.5 shrink-0" />
+            <span class="flex flex-col gap-0.5">
+              <span class="text-[12px] text-base-content/85">{{ $t('album.edit.hide_from_library') }}</span>
+              <span class="text-[11px] leading-snug text-base-content/40">{{ $t('album.edit.hide_from_library_hint') }}</span>
+            </span>
+          </label>
+          <label class="flex items-start gap-2 cursor-pointer">
+            <input v-model="scanAi" type="checkbox" class="checkbox checkbox-primary checkbox-xs mt-0.5 shrink-0" />
+            <span class="flex flex-col gap-0.5">
+              <span class="text-[12px] text-base-content/85">{{ $t('album.edit.scan_ai') }}</span>
+              <span class="text-[11px] leading-snug text-base-content/40">{{ $t('album.edit.scan_ai_hint') }}</span>
+            </span>
+          </label>
+          <label class="flex items-start gap-2 cursor-pointer">
+            <input v-model="scanFaces" type="checkbox" class="checkbox checkbox-primary checkbox-xs mt-0.5 shrink-0" />
+            <span class="flex flex-col gap-0.5">
+              <span class="text-[12px] text-base-content/85">{{ $t('album.edit.scan_faces') }}</span>
+              <span class="text-[11px] leading-snug text-base-content/40">{{ $t('album.edit.scan_faces_hint') }}</span>
+            </span>
+          </label>
+        </fieldset>
       </div>
 
       <!-- Scan Status -->
@@ -281,6 +311,7 @@ import { formatFileSize, formatTimestamp, openFolderDialog, getFolderName, isWit
 import { useUIStore } from '@/stores/uiStore';
 import { useLibraryStore } from '@/stores/libraryStore';
 import { getAlbumScanState } from '@/common/scanStatus';
+import { isAlbumHidden as isHiddenAlbumId } from '@/common/hiddenAlbums';
 
 import ModalDialog from '@/components/ModalDialog.vue';
 import TButton from '@/components/TButton.vue';
@@ -316,6 +347,10 @@ const activeTab = ref('general');
 const excludedFileTypes = ref<number[]>([]);
 const smallImageFilter = ref(0);
 const excludedFolders = ref<string[]>([]);
+const hideFromLibrary = ref(false);
+const scanAi = ref(true);
+const scanFaces = ref(true);
+const scanFlags = computed(() => (scanAi.value ? 1 : 0) | (scanFaces.value ? 2 : 0));
 const subfolders = ref<string[]>([]);
 const folderSearch = ref('');
 const isFolderSearchFocused = ref(false);
@@ -551,6 +586,9 @@ onMounted(async () => {
 
   if (isNewAlbum.value) {
     selectedFolder.value = props.initialFolderPath;
+    hideFromLibrary.value = false;
+    scanAi.value = true;
+    scanFaces.value = true;
   } else {
     album.value = await getAlbum(props.albumId);
     if (disposed || !album.value) return;
@@ -560,6 +598,10 @@ onMounted(async () => {
     excludedFileTypes.value = [1, 4, 2].filter(type => (Number(album.value.file_types ?? 7) & type) === 0);
     smallImageFilter.value = Number(album.value.small_image_filter || 0);
     excludedFolders.value = [...(album.value.excluded_folders || [])];
+    hideFromLibrary.value = isHiddenAlbumId(libStore.hiddenAlbumIds, Number(props.albumId));
+    const savedScanFlags = Number(album.value.scan_flags ?? 3);
+    scanAi.value = (savedScanFlags & 1) !== 0;
+    scanFaces.value = (savedScanFlags & 2) !== 0;
     initialFilters.value = JSON.stringify(filters.value);
     selectedFolder.value = album.value.path || '';
   }
@@ -650,7 +692,8 @@ const clickOk = async () => {
       inputDescriptionValue.value ? inputDescriptionValue.value : '',
       isNewAlbum.value,
       filters.value,
-      filtersChanged.value
+      filtersChanged.value,
+      { scanFlags: scanFlags.value, hideFromLibrary: hideFromLibrary.value }
     );
   }
 };

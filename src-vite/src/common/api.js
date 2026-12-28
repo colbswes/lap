@@ -484,8 +484,9 @@ export async function addAlbum(folderPath, name, description, filters = {}) {
       fileTypes = 7,
       smallImageFilter = 0,
       excludedFolders = [],
+      scanFlags = 3,
     } = filters || {};
-    const newAlbum = await invoke('add_album', { folderPath, name, description, fileTypes, smallImageFilter, excludedFolders });
+    const newAlbum = await invoke('add_album', { folderPath, name, description, fileTypes, smallImageFilter, excludedFolders, scanFlags });
     console.log('add_album', newAlbum);
     if(newAlbum) {
       return {
@@ -503,8 +504,8 @@ export async function addAlbum(folderPath, name, description, filters = {}) {
 // edit an album's profile
 export async function editAlbum(albumId, newName, newDescription, filters) {
   try {
-    const { fileTypes, smallImageFilter, excludedFolders } = filters;
-    const album = await invoke('edit_album', { id: albumId, name: newName, description: newDescription, fileTypes, smallImageFilter, excludedFolders });
+    const { fileTypes, smallImageFilter, excludedFolders, scanFlags } = filters;
+    const album = await invoke('edit_album', { id: albumId, name: newName, description: newDescription, fileTypes, smallImageFilter, excludedFolders, scanFlags });
     console.log('edit_album', album);
     if (album) {
       return album;
@@ -1003,6 +1004,24 @@ export async function addFilesToCollection(collectionId, fileIds) {
     console.error('Failed to add files to collection:', error);
     throw error;
   }
+}
+
+export async function dedupeCollection(collectionId) {
+  try {
+    const removed = await invoke('dedupe_collection', { collectionId });
+    return Array.isArray(removed) ? removed : [];
+  } catch (error) {
+    console.error('Failed to deduplicate collection:', error);
+    return [];
+  }
+}
+
+export async function exportCollection(collectionId, destDir) {
+  return await invoke('export_collection', {
+    collectionId,
+    destDir,
+    groupRawPairs: Boolean(config.settings.groupRawJpegPairs),
+  });
 }
 
 export async function removeFilesFromCollection(collectionId, fileIds) {

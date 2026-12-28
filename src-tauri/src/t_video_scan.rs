@@ -69,6 +69,7 @@ struct VideoFile {
     duration: Option<i64>,
     width: Option<i64>,
     height: Option<i64>,
+    scan_faces: bool,
 }
 
 pub(crate) fn pending_ids() -> Result<Vec<i64>, String> {
@@ -77,12 +78,18 @@ pub(crate) fn pending_ids() -> Result<Vec<i64>, String> {
 
 fn videos_to_scan(conn: &Connection) -> Result<Vec<VideoFile>, String> {
     let sql = format!(
-        "SELECT a.id, f.path || '/' || a.name, a.duration, a.width, a.height
-         FROM afiles a JOIN afolders f ON a.folder_id = f.id
+        "SELECT a.id, f.path || '/' || a.name, a.duration, a.width, a.height,
+                (COALESCE(al.scan_flags, 3) & {}) != 0
+         FROM afiles a
+         JOIN afolders f ON a.folder_id = f.id
+         JOIN albums al ON al.id = f.album_id
          WHERE {STANDALONE_VIDEO}
+           AND (COALESCE(al.scan_flags, 3) & {}) != 0
            AND IFNULL(a.cloud_only, 0) = 0
            AND NOT EXISTS (SELECT 1 FROM video_scans v WHERE v.file_id = a.id)
-         ORDER BY a.id"
+         ORDER BY a.id",
+        t_sqlite::Album::SCAN_FACES,
+        t_sqlite::Album::SCAN_AI,
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
@@ -93,6 +100,7 @@ fn videos_to_scan(conn: &Connection) -> Result<Vec<VideoFile>, String> {
                 duration: row.get(2)?,
                 width: row.get(3)?,
                 height: row.get(4)?,
+                scan_faces: row.get::<_, i64>(5)? != 0,
             })
         })
         .map_err(|e| e.to_string())?
@@ -103,13 +111,22 @@ fn videos_to_scan(conn: &Connection) -> Result<Vec<VideoFile>, String> {
 
 pub fn stats() -> Result<VideoScanStats, String> {
     let conn = t_sqlite::open_conn()?;
+    stats_on(&conn)
+}
+
+fn stats_on(conn: &Connection) -> Result<VideoScanStats, String> {
     let (total, scanned, concerts): (i64, i64, i64) = conn
         .query_row(
             &format!(
                 "SELECT COUNT(*), COUNT(v.file_id),
                         SUM(CASE WHEN v.concert_score >= ?1 THEN 1 ELSE 0 END)
-                 FROM afiles a LEFT JOIN video_scans v ON v.file_id = a.id
-                 WHERE {STANDALONE_VIDEO}"
+                 FROM afiles a
+                 JOIN afolders f ON a.folder_id = f.id
+                 JOIN albums al ON al.id = f.album_id
+                 LEFT JOIN video_scans v ON v.file_id = a.id
+                 WHERE {STANDALONE_VIDEO}
+                   AND (COALESCE(al.scan_flags, 3) & {}) != 0",
+                t_sqlite::Album::SCAN_AI,
             ),
             params![t_common::VIDEO_CONCERT_THRESHOLD],
             |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, Option<i64>>(2)?.unwrap_or(0))),
@@ -454,7 +471,8 @@ async fn run(app: &AppHandle, state: &VideoScanState) -> Result<(), String> {
         } else {
             video
         };
-        let Some(analysis) = analyze_video(video, &prompts, &refs, &state.cancel, embed, detect).await else {
+        let video_refs: &[(i64, Vec<Vec<f32>>)] = if video.scan_faces { &refs } else { &[] };
+        let Some(analysis) = analyze_video(video, &prompts, video_refs, &state.cancel, embed, detect).await else {
             break; // cancelled: a half-sampled video is rescanned next time
         };
         let VideoAnalysis { frames: frame_embeds, concert_score, hits } = analysis;
@@ -490,6 +508,31 @@ mod tests {
         let s = person_score(&[1.0, 0.0], &refs);
         assert!((s - (1.0 + 0.8 + 0.6) / 3.0).abs() < 1e-6);
         assert_eq!(person_score(&[1.0, 0.0], &[]), f32::MIN);
+    }
+
+    #[test]
+    fn videos_to_scan_and_stats_respect_album_scan_flags() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE albums(id INTEGER PRIMARY KEY, scan_flags INTEGER);
+             INSERT INTO albums VALUES (1, 3), (2, 1), (3, 2), (4, 0);
+             CREATE TABLE afolders(id INTEGER PRIMARY KEY, album_id INTEGER, path TEXT);
+             INSERT INTO afolders VALUES (10, 1, '/all'), (20, 2, '/ai-only'), (30, 3, '/faces-only'), (40, 4, '/none');
+             CREATE TABLE afiles(id INTEGER PRIMARY KEY, folder_id INTEGER, name TEXT, file_type INTEGER,
+                 duration INTEGER, width INTEGER, height INTEGER, cloud_only INTEGER, live_photo_video_id INTEGER);
+             INSERT INTO afiles VALUES
+                (1, 10, 'a.mov', 2, 10, 1920, 1080, 0, NULL),
+                (2, 20, 'b.mov', 2, 10, 1920, 1080, 0, NULL),
+                (3, 30, 'c.mov', 2, 10, 1920, 1080, 0, NULL),
+                (4, 40, 'd.mov', 2, 10, 1920, 1080, 0, NULL);
+             CREATE TABLE video_scans(file_id INTEGER PRIMARY KEY, scanned_at INTEGER, frame_count INTEGER, concert_score REAL);",
+        )
+        .unwrap();
+        let pending = videos_to_scan(&conn).unwrap();
+        let summary: Vec<(i64, bool)> = pending.iter().map(|v| (v.id, v.scan_faces)).collect();
+        assert_eq!(summary, vec![(1, true), (2, false)]);
+        let s = stats_on(&conn).unwrap();
+        assert_eq!((s.total, s.scanned, s.concerts), (2, 0, 0));
     }
 
     /// End-to-end check on a COPY of a real library with real models:

@@ -108,7 +108,7 @@ interface Suggestion {
 }
 
 const props = defineProps<{ person: { id: number; name?: string | null } }>();
-const emit = defineEmits<{ (e: 'close', payload: { changed: boolean }): void }>();
+const emit = defineEmits<{ (e: 'close', payload: { changed: boolean; notified: boolean }): void }>();
 
 const { t } = useI18n();
 const uiStore = useUIStore();
@@ -122,9 +122,18 @@ const errorMessage = ref('');
 const confirmedCount = ref(0);
 const rejectedCount = ref(0);
 let mounted = true;
+let dirtySinceLastEmit = false;
+let hasEmittedChanges = false;
 
 const personName = computed(() => props.person.name?.trim() || t('menu.person.unnamed'));
 const changed = computed(() => confirmedCount.value + rejectedCount.value > 0);
+
+function notifyPersonsChanged() {
+  if (!dirtySinceLastEmit) return;
+  dirtySinceLastEmit = false;
+  hasEmittedChanges = true;
+  void tauriEmit(PERSONS_CHANGED_EVENT, { personId: props.person.id, source: 'review-suggestions' });
+}
 
 async function load() {
   isLoading.value = true;
@@ -158,7 +167,9 @@ async function accept(item: Suggestion) {
   try {
     await assignFaceToPerson(item.face_id, { personId: props.person.id } as any);
     confirmedCount.value++;
+    dirtySinceLastEmit = true;
     drop(item);
+    if (!isBulkSaving.value) notifyPersonsChanged();
   } catch (error) {
     errorMessage.value = String(error);
   } finally {
@@ -171,7 +182,9 @@ async function reject(item: Suggestion) {
   try {
     await rejectFaceSuggestion(item.face_id, props.person.id);
     rejectedCount.value++;
+    dirtySinceLastEmit = true;
     drop(item);
+    if (!isBulkSaving.value) notifyPersonsChanged();
   } catch (error) {
     errorMessage.value = String(error);
   } finally {
@@ -182,21 +195,25 @@ async function reject(item: Suggestion) {
 async function acceptAll() {
   isBulkSaving.value = true;
   errorMessage.value = '';
+  let batchDone = 0;
   try {
     for (const item of [...suggestions.value]) {
       await accept(item);
       if (errorMessage.value) break;
+      batchDone++;
+      if (batchDone % 10 === 0) notifyPersonsChanged();
     }
   } finally {
     isBulkSaving.value = false;
+    notifyPersonsChanged();
   }
   if (suggestions.value.length === 0 && !errorMessage.value) void load();
 }
 
 function handleClose() {
   if (isBulkSaving.value) return;
-  if (changed.value) void tauriEmit(PERSONS_CHANGED_EVENT, { personId: props.person.id });
-  emit('close', { changed: changed.value });
+  notifyPersonsChanged();
+  emit('close', { changed: changed.value, notified: hasEmittedChanges });
 }
 
 function handleKeyDown(event: KeyboardEvent) {

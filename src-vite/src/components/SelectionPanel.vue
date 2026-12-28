@@ -170,6 +170,16 @@
             {{ $t('menu.file.copy_to_folder') }}
           </PanelActionButton>
           <PanelActionButton
+            v-if="querySource === 'collection'"
+            :icon="IconRemove"
+            :disabled="selectedCount === 0"
+            danger
+            @click="$emit('removeFromCollection')"
+          >
+            {{ $t('menu.file.remove_from_collection') }}
+          </PanelActionButton>
+          <PanelActionButton
+            v-else
             :icon="IconTrash"
             :disabled="selectedCount === 0 || originalsUnavailable"
             danger
@@ -182,7 +192,7 @@
       </div>
 
       <!-- more actions mirrored from the multi-select context menu -->
-      <div v-if="visibleMoreActions.length > 0 || querySource === 'collection'" class="border-t border-base-content/5 px-1 py-4 space-y-3">
+      <div v-if="visibleMoreActions.length > 0" class="border-t border-base-content/5 px-1 py-4 space-y-3">
         <div class="text-[10px] uppercase tracking-widest font-bold text-base-content/30">
           {{ $t('info_panel.more_actions') }}
         </div>
@@ -195,14 +205,6 @@
             @click="onMoreActionClick(item, $event)"
           >
             {{ item.label }}
-          </PanelActionButton>
-          <PanelActionButton
-            v-if="querySource === 'collection'"
-            :icon="IconCollection"
-            :disabled="selectedCount === 0"
-            @click="$emit('removeFromCollection')"
-          >
-            {{ $t('menu.file.remove_from_collection') }}
           </PanelActionButton>
         </div>
       </div>
@@ -223,6 +225,7 @@ import {
   IconFileArrowRight,
   IconTag,
   IconTrash,
+  IconRemove,
   IconRename,
   IconCollection,
   IconPerson,

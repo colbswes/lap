@@ -409,6 +409,49 @@ pub fn drag_export_path(placeholder_path: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(exported))
 }
 
+/// Materializes an Apple Photos item to a unique temporary directory for copying/exporting
+/// and removes the temporary directory automatically on drop so bulk exports don't fill SSD cache.
+pub struct ExportedTempFile {
+    path: PathBuf,
+    temp_root: PathBuf,
+}
+
+impl ExportedTempFile {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ExportedTempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.temp_root);
+    }
+}
+
+pub fn export_temp_file(placeholder_path: &str) -> Result<ExportedTempFile, String> {
+    let source = lookup(placeholder_path).ok_or("Item not found in Apple Photos")?;
+    let preferred = Path::new(placeholder_path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp_root = std::env::temp_dir().join(format!("lap-export-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_root).map_err(|e| e.to_string())?;
+    let exported = match native::export_file(
+        &source.asset_id,
+        source.live_video,
+        &preferred,
+        &temp_root.to_string_lossy(),
+        true,
+    ) {
+        Ok(path) => PathBuf::from(path),
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&temp_root);
+            return Err(error);
+        }
+    };
+    Ok(ExportedTempFile { path: exported, temp_root })
+}
+
 /// Keeps the Live Photo motion cache bounded; clips are re-fetched on demand.
 fn prune_live_cache(dir: &Path, limit: u64) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };

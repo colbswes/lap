@@ -396,6 +396,14 @@ export const useLibraryStore = defineStore('libraryStore', {
       });
     },
 
+    async setAlbumHidden(albumId, hidden) {
+      return await this.applyHiddenFilters({
+        albumIds: hidden
+          ? withHiddenIds(this.hiddenAlbumIds, [albumId])
+          : withoutHiddenId(this.hiddenAlbumIds, albumId),
+      });
+    },
+
     async showAllAlbums() {
       return await this.applyHiddenFilters({ albumIds: [] });
     },

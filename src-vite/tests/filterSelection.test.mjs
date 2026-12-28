@@ -23,16 +23,19 @@ const code = [
     "  window.addEventListener('keydown', handleLocalKeyDown);") + '}',
 ].join('\n');
 
-function fixture(index = 1) {
+function fixture(index = 1, { newestAtBottom = false } = {}) {
   const config = reactive({ main: { sidebarIndex: 9 }, camera: { isCamera: false },
     calendar: { view: 0 }, search: { fileType: 0, sortType: 0 }, settings: { showSubfolderFiles: false } });
   const libConfig = reactive({ _libraryId: 'test', activePane: 'content', collection: {}, event: {}, library: {},
     album: {}, smartAlbum: {}, person: {}, calendar: {}, tag: {}, location: {},
     camera: { lensMake: 'Nikon', lensModel: 'Lens 1' }, search: { searchText: '' } });
   const selectedItemIndex = ref(index);
+  const initialScrollToBottom = ref(false);
   const fileList = ref([1, 2, 3, 4].map(id => ({ id })));
   const contentReady = ref(true);
   const totalFileCount = ref(4);
+  const scrollbarTotal = ref(4);
+  const scrollbarPageSize = ref(2);
   const scrolled = [];
   let resultIds = [1, 2, 3, 4];
   let positionQuery = async id => resultIds.indexOf(id);
@@ -42,7 +45,8 @@ function fixture(index = 1) {
   const selectedCount = ref(0);
   const selectedSize = ref(0);
   const selectedFileIds = new Set();
-  const deps = { config, libConfig, selectedItemIndex, fileList, contentReady, totalFileCount, watch,
+  const deps = { config, libConfig, selectedItemIndex, initialScrollToBottom, fileList, contentReady, totalFileCount,
+    scrollbarTotal, scrollbarPageSize, isCurrentViewNewestAtBottom: () => newestAtBottom, watch,
     selectMode, selectedCount, selectedSize, selectedFileIds, scrollPosition: ref(0), console,
     nextTick: async () => { await nextTick(); await tickWait(); },
     getCurrentQueryFileIds: async () => resultIds,
@@ -74,6 +78,7 @@ function fixture(index = 1) {
     async load(ids) {
       resultIds = ids;
       totalFileCount.value = ids.length;
+      scrollbarTotal.value = ids.length;
       fileList.value = ids.map(id => ({ id }));
       state.restoreInitialSelectionIfNeeded();
       contentReady.value = true;
@@ -215,5 +220,18 @@ test('normal multi-selection restoration still follows file IDs after sorting', 
   assert.equal(f.selectedCount.value, 2);
   assert.equal(f.selectedSize.value, 20);
   assert.deepEqual(f.scrolled, [0]);
+  f.stop();
+});
+
+test('filtering out the focused file falls back to the bottom when newest is at the bottom', async () => {
+  const f = fixture(1, { newestAtBottom: true });
+  f.config.search.fileType = 3;
+  await nextTick();
+  f.refreshContentFromSelectionChange();
+  assert.equal(f.pendingId(), 2);
+  await f.load([1, 3, 4, 5]);
+  assert.equal(f.selectedItemIndex.value, 3);
+  assert.equal(f.initialScrollToBottom.value, true);
+  assert.equal(f.scrollPosition.value, 2);
   f.stop();
 });

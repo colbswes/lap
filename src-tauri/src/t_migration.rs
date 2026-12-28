@@ -222,6 +222,11 @@ fn get_migrations() -> Vec<Migration> {
             description: "Re-geocode PS locations to IL",
             sql: "",
         },
+        Migration {
+            version: 29,
+            description: "Add per-folder scan_flags column to albums",
+            sql: "",
+        },
     ]
 }
 
@@ -735,6 +740,11 @@ pub fn check_and_migrate(conn: &Connection) -> Result<(), String> {
                 drop_rating_and_culling(conn)?;
             } else if migration.version == 28 {
                 normalize_ps_locations(conn)?;
+            } else if migration.version == 29 {
+                if table_has_column(conn, "albums", "id")? && !table_has_column(conn, "albums", "scan_flags")? {
+                    conn.execute("ALTER TABLE albums ADD COLUMN scan_flags INTEGER NOT NULL DEFAULT 3", [])
+                        .map_err(|e| format!("Migration 29 failed adding scan_flags: {e}"))?;
+                }
             } else if migration.version == 21 {
                 migrate_tag_tree(conn)?;
             } else if !migration.sql.trim().is_empty() {
@@ -838,11 +848,11 @@ mod album_filter_migration_tests {
         assert!(!has_exclusion_index(&conn));
         check_and_migrate(&conn).unwrap();
         assert!(has_exclusion_index(&conn));
-        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 28);
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 29);
         // Running again changes nothing.
         check_and_migrate(&conn).unwrap();
         assert!(has_exclusion_index(&conn));
-        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 28);
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 29);
     }
 
     #[test]
@@ -904,7 +914,8 @@ mod album_filter_migration_tests {
         // Simulate migration completing before the version was persisted.
         conn.execute_batch("PRAGMA user_version=17;").unwrap();
         check_and_migrate(&conn).unwrap();
-        assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(),28);
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 29);
+        assert_eq!(conn.query_row("SELECT scan_flags FROM albums WHERE id = 1", [], |row| row.get::<_, i64>(0)).unwrap(), 3);
     }
 
     #[test]
@@ -919,7 +930,7 @@ mod album_filter_migration_tests {
         // Simulate migration completing before the version was persisted.
         conn.execute_batch("PRAGMA user_version=18;").unwrap();
         check_and_migrate(&conn).unwrap();
-        assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 28);
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 29);
     }
 
     #[test]
@@ -934,7 +945,7 @@ mod album_filter_migration_tests {
         conn.execute_batch("UPDATE afiles SET e_title='Existing'; PRAGMA user_version=21;").unwrap();
         check_and_migrate(&conn).unwrap();
         assert_eq!(conn.query_row("SELECT e_title FROM afiles", [], |r| r.get::<_,String>(0)).unwrap(), "Existing");
-        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_,i32>(0)).unwrap(), 28);
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_,i32>(0)).unwrap(), 29);
     }
 }
 
@@ -1156,7 +1167,7 @@ mod rating_culling_removal_tests {
         assert_eq!(dirty, [4 | 16 | 32, 8]);
         assert_eq!(
             conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(),
-            28
+            29
         );
     }
 
@@ -1198,7 +1209,7 @@ mod rating_culling_removal_tests {
         check_and_migrate(&conn).unwrap();
         assert_eq!(
             conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(),
-            28
+            29
         );
     }
 }
@@ -1252,7 +1263,34 @@ mod ps_location_migration_tests {
         assert_eq!(
             conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            28
+            29
+        );
+    }
+
+    #[test]
+    fn migration_29_adds_scan_flags_defaulting_to_all() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE albums(id INTEGER PRIMARY KEY, name TEXT);
+             INSERT INTO albums VALUES (1, 'Everyday'), (2, 'Family');
+             PRAGMA user_version = 28;",
+        )
+        .unwrap();
+        check_and_migrate(&conn).unwrap();
+        let flags: Vec<i64> = conn
+            .prepare("SELECT scan_flags FROM albums ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(flags, vec![3, 3]);
+        // Re-running with stale version is harmless.
+        conn.execute_batch("UPDATE albums SET scan_flags = 0 WHERE id = 2; PRAGMA user_version = 28;").unwrap();
+        check_and_migrate(&conn).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT scan_flags FROM albums WHERE id = 2", [], |r| r.get::<_, i64>(0)).unwrap(),
+            0
         );
     }
 }

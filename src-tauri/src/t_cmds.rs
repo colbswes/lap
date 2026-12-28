@@ -642,7 +642,7 @@ pub fn get_album_visible_counts() -> Result<HashMap<i64, i64>, String> {
 /// add an album
 #[tauri::command]
 pub fn add_album(app_handle: tauri::AppHandle, folder_path: &str, name: String, description: String,
-    file_types: i64, small_image_filter: i64, excluded_folders: Vec<String>) -> Result<Album, String> {
+    file_types: i64, small_image_filter: i64, excluded_folders: Vec<String>, scan_flags: Option<i64>) -> Result<Album, String> {
     t_utils::authorize_directory_scope(&app_handle, folder_path).map_err(|e| {
         format!(
             "Error while authorizing album folder '{}': {}",
@@ -652,7 +652,8 @@ pub fn add_album(app_handle: tauri::AppHandle, folder_path: &str, name: String, 
 
     let album = Album::add_album_to_db(folder_path)?;
     let id = album.id.ok_or("New album has no id")?;
-    if let Err(error) = Album::edit(id, &name, &description, file_types, small_image_filter, &excluded_folders) {
+    let scan_flags = scan_flags.unwrap_or(Album::SCAN_ALL);
+    if let Err(error) = Album::edit(id, &name, &description, file_types, small_image_filter, &excluded_folders, scan_flags) {
         let _ = Album::delete_from_db(id);
         return Err(error);
     }
@@ -662,10 +663,11 @@ pub fn add_album(app_handle: tauri::AppHandle, folder_path: &str, name: String, 
 /// edit an album
 #[tauri::command]
 pub async fn edit_album(state: State<'_, IndexCancellation>, id: i64, name: String, description: String,
-    file_types: i64, small_image_filter: i64, excluded_folders: Vec<String>) -> Result<usize, String> {
+    file_types: i64, small_image_filter: i64, excluded_folders: Vec<String>, scan_flags: Option<i64>) -> Result<usize, String> {
     // Block new scans/syncs, then finish cancellation before changing the scope
     // used by the running scan's sweep.
     let old = Album::get_album_by_id(id)?;
+    let scan_flags = scan_flags.unwrap_or(old.scan_flags);
     let scope_changed = old.file_types != file_types || old.excluded_folders != excluded_folders
         || old.small_image_filter != small_image_filter;
     let _scope_guard = scope_changed.then(|| t_utils::AlbumRemovalGuard::acquire(id));
@@ -675,7 +677,7 @@ pub async fn edit_album(state: State<'_, IndexCancellation>, id: i64, name: Stri
     }
     let lock = t_utils::album_sync_lock(id);
     let _guard = lock.lock().map_err(|_| "Album sync lock poisoned".to_string())?;
-    Album::edit(id, &name, &description, file_types, small_image_filter, &excluded_folders)
+    Album::edit(id, &name, &description, file_types, small_image_filter, &excluded_folders, scan_flags)
 }
 
 #[tauri::command]
@@ -1600,18 +1602,200 @@ pub struct CollectionAddResult {
 }
 
 #[tauri::command]
-pub fn add_files_to_collection(
+pub async fn add_files_to_collection(
     collection_id: i64,
     file_ids: Vec<i64>,
 ) -> Result<CollectionAddResult, String> {
-    ACollection::add_files(collection_id, file_ids)
-        .map(|(added_file_ids, skipped_file_ids)| CollectionAddResult {
-            added: added_file_ids.len(),
-            skipped: skipped_file_ids.len(),
-            added_file_ids,
-            skipped_file_ids,
+    tauri::async_runtime::spawn_blocking(move || {
+        ACollection::add_files(collection_id, file_ids).map(|(added_file_ids, skipped_file_ids)| {
+            CollectionAddResult {
+                added: added_file_ids.len(),
+                skipped: skipped_file_ids.len(),
+                added_file_ids,
+                skipped_file_ids,
+            }
         })
-        .map_err(|e| format!("Error while adding files to collection: {}", e))
+    })
+    .await
+    .map_err(|e| format!("Collection add task failed: {}", e))?
+    .map_err(|e| format!("Error while adding files to collection: {}", e))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionExportResult {
+    pub exported: usize,
+    pub failed: usize,
+    pub export_dir: String,
+    pub folder_name: String,
+}
+
+fn sanitize_export_folder_name(name: &str) -> String {
+    let sanitized: String = name
+        .trim()
+        .chars()
+        .map(|ch| match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let cleaned = sanitized.trim_matches(|c| c == '.' || c == ' ').to_string();
+    if cleaned.is_empty() {
+        "Collection".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn is_heic_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "heic" | "heif" | "hif"))
+        .unwrap_or(false)
+}
+
+fn export_heic_as_jpeg(src_path: &Path, export_dir: &Path) -> Result<String, String> {
+    let stem = src_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("photo");
+    let mut candidate = export_dir.join(format!("{stem}.jpg"));
+    let mut index = 1usize;
+    while candidate.exists() {
+        candidate = export_dir.join(format!("{stem} ({index}).jpg"));
+        index += 1;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("/usr/bin/sips")
+            .args(["-s", "format", "jpeg", "-s", "formatOptions", "92"])
+            .arg(src_path)
+            .arg("--out")
+            .arg(&candidate)
+            .output()
+            .map_err(|e| format!("Failed to launch sips: {e}"))?;
+        if !status.status.success() {
+            let _ = fs::remove_file(&candidate);
+            return Err(format!(
+                "sips failed converting '{}': {}",
+                src_path.display(),
+                String::from_utf8_lossy(&status.stderr).trim()
+            ));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let img = crate::t_heif::decode_heif_to_dynamic_image(src_path)
+            .map_err(|e| format!("Failed to decode HEIF '{}': {e}", src_path.display()))?;
+        let mut out = fs::File::create(&candidate).map_err(|e| e.to_string())?;
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 92);
+        encoder
+            .encode_image(&img.to_rgb8())
+            .map_err(|e| format!("Failed to encode JPEG '{}': {e}", candidate.display()))?;
+    }
+
+    Ok(candidate.to_string_lossy().into_owned())
+}
+
+fn export_collection_files(
+    collection_name: &str,
+    file_paths: &[String],
+    dest_dir: &str,
+    group_raw_pairs: bool,
+) -> Result<CollectionExportResult, String> {
+    let dest_root = Path::new(dest_dir);
+    if !dest_root.is_dir() {
+        return Err(format!("Destination folder is not accessible: {}", dest_dir));
+    }
+    let folder_name = sanitize_export_folder_name(collection_name);
+    let export_dir = dest_root.join(&folder_name);
+    fs::create_dir_all(&export_dir)
+        .map_err(|e| format!("Failed to create export folder '{}': {}", export_dir.display(), e))?;
+    let export_dir_str = export_dir.to_string_lossy().into_owned();
+
+    let mut exported = 0usize;
+    let mut failed = 0usize;
+    crate::metadata::files::with_transfer_cache(None, |xmp_cache| {
+        for file_path in file_paths {
+            let result = if crate::t_photos_source::is_photos_path(file_path) {
+                crate::t_photos_source::export_temp_file(file_path).and_then(|temp| {
+                    if is_heic_path(temp.path()) {
+                        export_heic_as_jpeg(temp.path(), &export_dir)
+                    } else {
+                        let temp_str = temp.path().to_string_lossy().into_owned();
+                        copy_file_with_cache(&temp_str, &export_dir_str, "keep_both", group_raw_pairs, xmp_cache)
+                    }
+                })
+            } else if is_heic_path(Path::new(file_path)) {
+                export_heic_as_jpeg(Path::new(file_path), &export_dir)
+            } else {
+                copy_file_with_cache(file_path, &export_dir_str, "keep_both", group_raw_pairs, xmp_cache)
+            };
+            match result {
+                Ok(_) => exported += 1,
+                Err(error) => {
+                    failed += 1;
+                    eprintln!("Collection export failed for {}: {}", file_path, error);
+                }
+            }
+        }
+        Ok::<(), String>(())
+    })?;
+
+    Ok(CollectionExportResult {
+        exported,
+        failed,
+        export_dir: export_dir_str,
+        folder_name,
+    })
+}
+
+#[tauri::command]
+pub async fn export_collection(
+    collection_id: i64,
+    dest_dir: String,
+    group_raw_pairs: Option<bool>,
+) -> Result<CollectionExportResult, String> {
+    let group_raw_pairs = group_raw_pairs.unwrap_or(true);
+    tauri::async_runtime::spawn_blocking(move || {
+        let collection = ACollection::get(collection_id)
+            .map_err(|e| format!("Collection not found: {}", e))?;
+        let conn = crate::t_sqlite::open_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT f.path || '/' || a.name
+                 FROM acollections_files cf
+                 JOIN afiles a ON a.id = cf.file_id
+                 JOIN afolders f ON f.id = a.folder_id
+                 WHERE cf.collection_id = ?1
+                   AND a.id NOT IN (
+                       SELECT live_photo_video_id FROM afiles WHERE live_photo_video_id IS NOT NULL
+                   )
+                 ORDER BY cf.added_at ASC, a.id ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let file_paths: Vec<String> = stmt
+            .query_map(rusqlite::params![collection_id], |row| row.get(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        drop(stmt);
+        drop(conn);
+        export_collection_files(&collection.name, &file_paths, &dest_dir, group_raw_pairs)
+    })
+    .await
+    .map_err(|e| format!("Collection export task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn dedupe_collection(collection_id: i64) -> Result<Vec<i64>, String> {
+    tauri::async_runtime::spawn_blocking(move || ACollection::dedupe(collection_id))
+        .await
+        .map_err(|e| format!("Collection dedupe task failed: {}", e))?
+        .map_err(|e| format!("Error while deduplicating collection: {}", e))
 }
 
 #[tauri::command]
@@ -2288,6 +2472,13 @@ pub fn copy_file(
         // Copying into the Apple Photos folder adds the item to Apple Photos.
         let companion = live_photo_companion_path(file_path);
         return crate::t_photos_source::add_to_photos(file_path, companion.as_deref());
+    }
+    if crate::t_photos_source::is_photos_path(file_path) {
+        let temp = crate::t_photos_source::export_temp_file(file_path)?;
+        let temp_str = temp.path().to_string_lossy().into_owned();
+        return crate::metadata::files::with_transfer_cache(batch_id, |xmp_cache| {
+            copy_file_with_cache(&temp_str, new_folder_path, conflict_policy, group_raw_pairs, xmp_cache)
+        });
     }
     crate::metadata::files::with_transfer_cache(batch_id, |xmp_cache| {
         copy_file_with_cache(file_path, new_folder_path, conflict_policy, group_raw_pairs, xmp_cache)
@@ -6090,5 +6281,62 @@ mod favorite_persistence_tests {
         assert_eq!(params.file_ids, vec![1, 2]);
         assert_eq!(params.is_favorite, Some(true));
         assert!(params.rotate_delta.is_none() && params.comment.is_none());
+    }
+
+    #[test]
+    fn export_collection_preserves_duplicate_names_and_counts_failures() {
+        let root = TestDbDir(std::env::temp_dir().join(format!(
+            "lap-export-col-{}",
+            uuid::Uuid::new_v4()
+        )));
+        let cam1 = root.0.join("cam1");
+        let cam2 = root.0.join("cam2");
+        let dest = root.0.join("external");
+        std::fs::create_dir_all(&cam1).unwrap();
+        std::fs::create_dir_all(&cam2).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        let db_path = root.0.join("catalog.db");
+        TEST_DB_PATH.with(|path| path.replace(Some(db_path.to_str().unwrap().into())));
+        {
+            let conn = open_conn().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE afolders(id INTEGER PRIMARY KEY, album_id INTEGER, name TEXT, path TEXT,
+                     created_at INTEGER, modified_at INTEGER, is_favorite INTEGER,
+                     is_excluded_from_search INTEGER DEFAULT 0, has_subfolders INTEGER);
+                 CREATE TABLE afiles(id INTEGER PRIMARY KEY, folder_id INTEGER, name TEXT,
+                     media_subtype TEXT, live_photo_video_id INTEGER);",
+            )
+            .unwrap();
+        }
+
+        let p1 = cam1.join("IMG_6046.JPG");
+        let p2 = cam2.join("IMG_6046.JPG");
+        let missing = cam2.join("MISSING.JPG");
+        std::fs::write(&p1, b"camera-one-photo").unwrap();
+        std::fs::write(&p2, b"camera-two-photo").unwrap();
+
+        let result = super::export_collection_files(
+            "Family / 1998",
+            &[
+                p1.to_string_lossy().into_owned(),
+                p2.to_string_lossy().into_owned(),
+                missing.to_string_lossy().into_owned(),
+            ],
+            &dest.to_string_lossy(),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(result.folder_name, "Family _ 1998");
+        assert_eq!(result.exported, 2);
+        assert_eq!(result.failed, 1);
+
+        let exported_dir = std::path::PathBuf::from(&result.export_dir);
+        let mut contents: Vec<Vec<u8>> = std::fs::read_dir(&exported_dir)
+            .unwrap()
+            .map(|e| std::fs::read(e.unwrap().path()).unwrap())
+            .collect();
+        contents.sort();
+        assert_eq!(contents, vec![b"camera-one-photo".to_vec(), b"camera-two-photo".to_vec()]);
     }
 }

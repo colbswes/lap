@@ -101,6 +101,7 @@
                 isCollectionHidden(collection.id) ? 'opacity-50' : '',
               ]"
               @click="selectCollection(collection)"
+              @contextmenu.prevent.stop="(e: MouseEvent) => handleCollectionContextMenu(collection, e)"
             >
             <IconDragHandle
               v-if="isReorderingCollections && canReorderCollections"
@@ -150,6 +151,7 @@
                 ]"
               >
                 <ContextMenu
+                  :ref="(el: any) => { if (el) collectionContextMenus[collection.id] = el; else delete collectionContextMenus[collection.id]; }"
                   :iconMenu="IconMore"
                   :menuItems="collectionMenuItems(collection)"
                   :smallIcon="true"
@@ -208,13 +210,15 @@ import { emit as tauriEmit, listen } from '@tauri-apps/api/event';
 import { useI18n } from 'vue-i18n';
 import { useUIStore } from '@/stores/uiStore';
 import { config, libConfig } from '@/common/config';
-import { clearCollection, createCollection, deleteCollection as deleteCollectionApi, getCollectionCounts, getCollectionQueryFileIds, listCollections, renameCollection, reorderCollections, setCollectionKind } from '@/common/api';
+import { clearCollection, createCollection, dedupeCollection, deleteCollection as deleteCollectionApi, exportCollection, getCollectionCounts, getCollectionQueryFileIds, listCollections, renameCollection, reorderCollections, setCollectionKind } from '@/common/api';
+import { openFolderDialog } from '@/common/utils';
+import { useToast } from '@/common/toast';
 import { collectionKindIcon, COLLECTION_KINDS, type CollectionKind } from '@/common/collectionKinds';
 import { isHiddenId } from '@/common/hiddenAlbums';
 import { SIDEBAR } from '@/common/constants';
 import { buildSmartDraftFromCollection, makeDefaultQueryParams } from '@/common/collectionActions';
 import { useLibraryChangeRefresh } from '@/composables/useLibraryChangeRefresh';
-import { IconAdd, IconRight, IconRename, IconMore, IconFolderCog, IconHide, IconTag, IconTrash, IconClose, IconSearch, IconDragHandle, IconOrder, IconUnhide, IconOk } from '@/common/icons';
+import { IconAdd, IconRight, IconRename, IconMore, IconFolderCog, IconHide, IconTag, IconTrash, IconClose, IconSearch, IconDragHandle, IconOrder, IconUnhide, IconOk, IconSimilar, IconDownload } from '@/common/icons';
 import { VueDraggable, type DraggableEvent } from 'vue-draggable-plus';
 import ContextMenu from '@/components/ContextMenu.vue';
 import MessageBox from '@/components/MessageBox.vue';
@@ -231,6 +235,7 @@ const props = defineProps({
 const emit = defineEmits(['toggle-expanded']);
 
 const { t } = useI18n();
+const toast = useToast();
 const uiStore = useUIStore();
 type Collection = {
   id: number;
@@ -241,6 +246,8 @@ type Collection = {
 };
 
 const collections = ref<Collection[]>([]);
+const collectionContextMenus: Record<number, any> = {};
+const exportingCollectionIds = ref<Set<number>>(new Set());
 const isLoadingCollections = ref(true);
 const maxCollectionCount = computed(() => Math.max(1, Number(config.main.maxCollectionCount) || 100));
 const searchQuery = ref('');
@@ -540,6 +547,18 @@ function collectionMenuItems(collection: Collection) {
       action: () => { void openTaggingForCollection(collection); },
     },
     {
+      label: t('collection.export'),
+      icon: IconDownload,
+      disabled: getCollectionDisplayCount(collection) === 0 || exportingCollectionIds.value.has(collection.id),
+      action: () => { void runExportCollection(collection); },
+    },
+    {
+      label: t('collection.dedupe'),
+      icon: IconSimilar,
+      disabled: getCollectionDisplayCount(collection) < 2,
+      action: () => { void runDedupeCollection(collection); },
+    },
+    {
       label: t('collection.clear'),
       action: () => { clearTarget.value = collection; },
     },
@@ -550,6 +569,52 @@ function collectionMenuItems(collection: Collection) {
       action: () => deleteCollection(collection),
     },
   ];
+}
+
+function handleCollectionContextMenu(collection: Collection, event: MouseEvent) {
+  if (renamingId.value === collection.id) return;
+  collectionContextMenus[collection.id]?.open(event.clientX, event.clientY);
+}
+
+async function runExportCollection(collection: Collection) {
+  if (exportingCollectionIds.value.has(collection.id)) return;
+  const destDir = await openFolderDialog(t('collection.export_title'));
+  if (!destDir) return;
+  exportingCollectionIds.value = new Set([...exportingCollectionIds.value, collection.id]);
+  toast.info(t('collection.exporting_toast', { name: collection.name }));
+  try {
+    const result = await exportCollection(collection.id, destDir);
+    const exported = Number(result?.exported || 0);
+    const failed = Number(result?.failed || 0);
+    const folderName = String(result?.folderName || collection.name);
+    if (exported > 0) {
+      toast.success(t('collection.exported_toast', { count: exported.toLocaleString(), dest: folderName }));
+    }
+    if (failed > 0) {
+      toast.error(t('collection.export_failed_toast', { count: failed.toLocaleString() }));
+    }
+  } catch (error) {
+    console.error('Failed to export collection:', error);
+    toast.error(t('collection.export_failed_toast', { count: getCollectionDisplayCount(collection).toLocaleString() }));
+  } finally {
+    const next = new Set(exportingCollectionIds.value);
+    next.delete(collection.id);
+    exportingCollectionIds.value = next;
+  }
+}
+
+async function runDedupeCollection(collection: Collection) {
+  const removed = await dedupeCollection(collection.id);
+  if (removed.length > 0) {
+    await loadCollections();
+    await tauriEmit('collection-files-dropped', { collectionId: collection.id });
+    if (libConfig.activePane === 'collection' && Number(libConfig.collection.selectedId) === collection.id) {
+      libConfig.collection.activateTick = Number(libConfig.collection.activateTick || 0) + 1;
+    }
+    toast.success(t('collection.deduped_toast', { count: removed.length }));
+  } else {
+    toast.info(t('collection.no_duplicates_toast'));
+  }
 }
 
 async function changeCollectionKind(collection: Collection, kind: CollectionKind) {

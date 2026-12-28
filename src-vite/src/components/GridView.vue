@@ -26,12 +26,14 @@
       :geometry="virtualScrollGeometry"
       :content-height="virtualScrollContentHeight"
       :transition="isLayoutTransitioning"
+      :initial-scroll-to-bottom="initialScrollToBottom"
       key-field="id"
       :emit-update="true"
       :buffer="4"
       v-slot="{ item, index }"
       @update="onUpdate"
       @scroll="onScroll"
+      @initial-scroll-applied="$emit('initial-scroll-applied')"
     >
       <div
         v-if="isGroupRow(item)"
@@ -161,6 +163,7 @@ const props = withDefaults(defineProps<{
   draggedFileIds?: Set<number>;
   gridSize: number;
   selectionScrollSuppressed?: boolean;
+  initialScrollToBottom?: boolean;
 }>(), {
   selectedItemIndex: -1,
   timelineData: () => [],
@@ -179,6 +182,7 @@ const props = withDefaults(defineProps<{
   draggedFileIds: () => new Set<number>(),
   gridSize: 120,
   selectionScrollSuppressed: false,
+  initialScrollToBottom: false,
 });
 
 const emit = defineEmits([
@@ -197,6 +201,7 @@ const emit = defineEmits([
   'item-drag-start',
   'item-drag',
   'item-drag-end',
+  'initial-scroll-applied',
 ]);
 
 const uiStore = useUIStore();
@@ -597,7 +602,7 @@ watch(() => props.selectedItemIndex, (newValue) => {
   if (newValue !== -1) {
     scrollToItem(newValue);
   }
-});
+}, { flush: 'post' });
 
 onMounted(() => {
   if (containerRef.value) {
@@ -784,8 +789,16 @@ function scrollToItem(index: number, center = false) {
 
 function scrollToPosition(scrollTop: number) {
   if (scroller.value && !isFilmstripView.value) {
-    scroller.value.$el.scrollTop = scrollTop;
+    if (typeof scroller.value.scrollToPosition === 'function') {
+      scroller.value.scrollToPosition(scrollTop);
+    } else {
+      scroller.value.$el.scrollTop = scrollTop;
+    }
   }
+}
+
+function scrollToBottom() {
+  scroller.value?.scrollToBottom?.();
 }
 
 function scrollToRowIndex(rowIndex: number) {
@@ -938,6 +951,8 @@ function getGroupIcon(item: any) {
       return IconCamera;
     case GROUP.LENS:
       return IconCameraAperture;
+    case GROUP.LIBRARY_SCOPE:
+      return item?.group_id === 'outside' ? IconFolder : IconFiles;
     default:
       return IconFiles;
   }
@@ -992,6 +1007,7 @@ defineExpose({
   getColumnCount,
   scrollToItem,
   scrollToPosition,
+  scrollToBottom,
   scrollToRowIndex,
   getScrollTop,
   centerItem,

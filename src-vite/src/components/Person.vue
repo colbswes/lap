@@ -594,12 +594,12 @@ const getMultiSelectionMenuItems = () => {
 // Person whose suggestions are being reviewed.
 const reviewPerson = ref<any | null>(null);
 
-function onReviewClosed(payload: { changed: boolean }) {
+function onReviewClosed(payload: { changed: boolean; notified?: boolean }) {
   const reviewedId = reviewPerson.value?.id;
   reviewPerson.value = null;
-  if (!payload.changed) return;
-  void loadPersons(true, true);
-  // Refresh the grid if it is showing this person's photos.
+  if (!payload.changed || payload.notified) return;
+  void loadPersons(true, true, true);
+  // Fallback refresh if the dialog didn't already emit PERSONS_CHANGED_EVENT.
   if (reviewedId && libConfig.person.id === reviewedId) {
     libConfig.person.activateTick = Number(libConfig.person.activateTick || 0) + 1;
   }
@@ -778,17 +778,19 @@ onUnmounted(() => {
   if (unlistenCluster) unlistenCluster();
 });
 
-async function loadPersons(reset = true, validateSelectedPerson = false) {
+async function loadPersons(reset = true, validateSelectedPerson = false, preserveList = false) {
   if (!reset && (!hasMorePersons.value || isLoadingMorePersons.value || isLoadingPersons.value)) return;
 
   const requestId = reset ? ++personLoadRequest : personLoadRequest;
   const libraryId = libConfig._libraryId;
   const search = personSearch.value.trim();
   if (reset) {
-    clearMultiSelection();
-    isLoadingPersons.value = true;
-    allPersons.value = [];
-    hasMorePersons.value = false;
+    if (!preserveList) {
+      clearMultiSelection();
+      isLoadingPersons.value = true;
+      allPersons.value = [];
+      hasMorePersons.value = false;
+    }
   } else {
     isLoadingMorePersons.value = true;
   }
@@ -1271,19 +1273,29 @@ useLibraryChangeRefresh(
   (payload) => payload?.origin === 'person',
 );
 
-// Face edits made outside this panel (file info, "Not <name>") change counts and may delete persons.
+// Face edits made outside this panel (file info, "Not <name>", Review Suggestions) change counts and may delete persons.
 let unlistenPersonsChanged: (() => void) | null = null;
 let personsChangedDisposed = false;
+let personsChangedTimer: ReturnType<typeof setTimeout> | null = null;
 onMounted(async () => {
   const stop = await listen(PERSONS_CHANGED_EVENT, () => {
-    void loadPersons(true, true);
-    void checkFaceStats();
+    if (personsChangedTimer) clearTimeout(personsChangedTimer);
+    personsChangedTimer = setTimeout(() => {
+      personsChangedTimer = null;
+      if (personsChangedDisposed) return;
+      void loadPersons(true, true, true);
+      void checkFaceStats();
+    }, 100);
   });
   if (personsChangedDisposed) stop();
   else unlistenPersonsChanged = stop;
 });
 onUnmounted(() => {
   personsChangedDisposed = true;
+  if (personsChangedTimer) {
+    clearTimeout(personsChangedTimer);
+    personsChangedTimer = null;
+  }
   unlistenPersonsChanged?.();
 });
 

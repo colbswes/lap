@@ -685,13 +685,17 @@ pub fn face_suggestions(person_id: i64, limit: usize) -> Result<Vec<FaceSuggesti
         confirmed: bool,
         person_name: Option<String>,
     }
+    let visible_file_conditions = t_sqlite::Person::visible_file_conditions(&conn);
     let rows: Vec<Row> = {
         let mut stmt = conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT f.id, f.file_id, f.embedding, f.person_id, f.confirmed, p.name
-                 FROM faces f LEFT JOIN persons p ON p.id = f.person_id
-                 WHERE f.kind = ?1",
-            )
+                 FROM faces f
+                 JOIN afiles a ON a.id = f.file_id
+                 JOIN afolders b ON b.id = a.folder_id
+                 LEFT JOIN persons p ON p.id = f.person_id
+                 WHERE f.kind = ?1{visible_file_conditions}"
+            ))
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([kind.face_kind()], |row| {

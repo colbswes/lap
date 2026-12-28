@@ -612,6 +612,9 @@ const menuItems = useFileMenuItems(
   isMac,
   t,
   (action) => emit('action', action),
+  {
+    inCollection: computed(() => props.querySource === 'collection'),
+  },
 );
 
 const getGridLabelText = (file: any, option: number) => {

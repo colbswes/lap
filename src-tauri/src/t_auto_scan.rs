@@ -63,11 +63,20 @@ const ANALYSIS_SETTLE: Duration = Duration::from_secs(2);
 const ANALYSIS_MAX_SETTLE: Duration = Duration::from_secs(10);
 
 const EMBED_PENDING_SQL: &str =
-    "SELECT id FROM afiles WHERE file_type IN (1, 3) AND embeds IS NULL ORDER BY id DESC";
+    "SELECT a.id FROM afiles a
+     JOIN afolders f ON f.id = a.folder_id
+     JOIN albums al ON al.id = f.album_id
+     WHERE a.file_type IN (1, 3) AND a.embeds IS NULL
+       AND (COALESCE(al.scan_flags, 3) & 1) != 0
+     ORDER BY a.id DESC";
 // Mirrors Face::get_image_files_for_faces without a rescan.
 const FACE_PENDING_SQL: &str =
-    "SELECT id FROM afiles WHERE file_type = 1 AND (has_faces IS NULL OR has_faces = 0)
-       AND width IS NOT NULL AND height IS NOT NULL";
+    "SELECT a.id FROM afiles a
+     JOIN afolders f ON f.id = a.folder_id
+     JOIN albums al ON al.id = f.album_id
+     WHERE a.file_type = 1 AND (a.has_faces IS NULL OR a.has_faces = 0)
+       AND (COALESCE(al.scan_flags, 3) & 2) != 0
+       AND a.width IS NOT NULL AND a.height IS NOT NULL";
 
 fn current_library() -> String {
     t_config::current_library_id().unwrap_or_default()
@@ -551,5 +560,32 @@ mod tests {
         let pending = pending_thumbs_on(&conn).unwrap();
         let summary: Vec<(i64, i64)> = pending.iter().map(|item| (item.file_id, item.prev_error)).collect();
         assert_eq!(summary, vec![(5, 0), (4, 1), (2, 0)]);
+    }
+
+    #[test]
+    fn pending_analysis_queries_respect_album_scan_flags() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE albums(id INTEGER PRIMARY KEY, scan_flags INTEGER);
+             INSERT INTO albums VALUES (1, 3), (2, 1), (3, 2), (4, 0);
+             CREATE TABLE afolders(id INTEGER PRIMARY KEY, album_id INTEGER, path TEXT);
+             INSERT INTO afolders VALUES (10, 1, '/all'), (20, 2, '/ai-only'), (30, 3, '/faces-only'), (40, 4, '/none');
+             CREATE TABLE afiles(id INTEGER PRIMARY KEY, folder_id INTEGER, file_type INTEGER, embeds BLOB, has_faces INTEGER, width INTEGER, height INTEGER);
+             INSERT INTO afiles VALUES
+                (1, 10, 1, NULL, 0, 1000, 1000),
+                (2, 20, 1, NULL, 0, 1000, 1000),
+                (3, 30, 1, NULL, 0, 1000, 1000),
+                (4, 40, 1, NULL, 0, 1000, 1000);",
+        )
+        .unwrap();
+        let query_ids = |sql: &str| -> Vec<i64> {
+            let mut stmt = conn.prepare(sql).unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(query_ids(EMBED_PENDING_SQL), vec![2, 1]);
+        assert_eq!(query_ids(FACE_PENDING_SQL), vec![1, 3]);
     }
 }

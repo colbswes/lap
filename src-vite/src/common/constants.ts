@@ -56,6 +56,7 @@ export const GROUP = {
   YEAR: 8,
   FILE_TYPE: 9,
   // 10 was CULLING (removed).
+  LIBRARY_SCOPE: 11,
 } as const;
 
 export type Group = (typeof GROUP)[keyof typeof GROUP];

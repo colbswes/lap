@@ -323,6 +323,8 @@ async fn main() {
             t_cmds::delete_collection,
             t_cmds::reorder_collections,
             t_cmds::add_files_to_collection,
+            t_cmds::dedupe_collection,
+            t_cmds::export_collection,
             t_cmds::remove_files_from_collection,
             t_cmds::get_collection_selection_counts,
             t_cmds::clear_collection,

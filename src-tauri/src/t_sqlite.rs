@@ -227,6 +227,8 @@ pub struct Album {
     pub file_types: i64, // 1=photos, 2=videos, 4=RAW
     pub small_image_filter: i64,
     pub excluded_folders: Vec<String>,
+    #[serde(default = "default_album_scan_flags")]
+    pub scan_flags: i64, // 1=AI search & video scan, 2=face & pet recognition
 }
 
 fn default_album_visible() -> bool {
@@ -237,6 +239,10 @@ fn default_album_accessible() -> bool {
     true
 }
 
+fn default_album_scan_flags() -> i64 {
+    Album::SCAN_ALL
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AlbumDisplayOrder {
@@ -245,6 +251,14 @@ pub struct AlbumDisplayOrder {
 }
 
 impl Album {
+    pub const SCAN_AI: i64 = 1;
+    pub const SCAN_FACES: i64 = 2;
+    pub const SCAN_ALL: i64 = Self::SCAN_AI | Self::SCAN_FACES;
+
+    pub fn allows_ai_scan(&self) -> bool {
+        self.scan_flags & Self::SCAN_AI != 0
+    }
+
     pub fn allows_file_type(&self, file_type: i64) -> bool {
         let bit = match file_type { 1 => 1, 2 => 2, 3 => 4, _ => return true };
         self.file_types & bit != 0
@@ -262,8 +276,11 @@ impl Album {
     }
 
     pub fn edit(id: i64, name: &str, description: &str, file_types: i64,
-        small_image_filter: i64, excluded_folders: &[String]) -> Result<usize, String> {
-        if !(1..=7).contains(&file_types) || !matches!(small_image_filter, 0 | 160 | 320 | 640) {
+        small_image_filter: i64, excluded_folders: &[String], scan_flags: i64) -> Result<usize, String> {
+        if !(1..=7).contains(&file_types)
+            || !matches!(small_image_filter, 0 | 160 | 320 | 640)
+            || !(0..=Self::SCAN_ALL).contains(&scan_flags)
+        {
             return Err("Invalid album filters".into());
         }
         // Only one normal path component is allowed; never accept a relative traversal or glob.
@@ -273,17 +290,17 @@ impl Album {
             return Err("Excluded folders must be first-level subfolder names".into());
         }
         let mut conn = open_conn()?;
-        Self::edit_on(&mut conn, id, name, description, file_types, small_image_filter, excluded_folders)
+        Self::edit_on(&mut conn, id, name, description, file_types, small_image_filter, excluded_folders, scan_flags)
     }
 
     fn edit_on(conn: &mut Connection, id: i64, name: &str, description: &str, file_types: i64,
-        small_image_filter: i64, excluded_folders: &[String]) -> Result<usize, String> {
+        small_image_filter: i64, excluded_folders: &[String], scan_flags: i64) -> Result<usize, String> {
         let excluded = serde_json::to_string(excluded_folders).map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let changed = tx.execute("UPDATE albums SET name=?1, description=?2,
             indexed=CASE WHEN file_types != ?3 OR excluded_folders != ?5 OR COALESCE(small_image_filter, 0) != ?4 THEN 0 ELSE indexed END,
-            file_types=?3, small_image_filter=?4, excluded_folders=?5 WHERE id=?6",
-            params![name, description, file_types, small_image_filter, excluded, id]).map_err(|e| e.to_string())?;
+            file_types=?3, small_image_filter=?4, excluded_folders=?5, scan_flags=?6 WHERE id=?7",
+            params![name, description, file_types, small_image_filter, excluded, scan_flags, id]).map_err(|e| e.to_string())?;
         // Pairing is derived state. A retained excluded companion must not still
         // be opened through an included RAW or Live Photo primary.
         tx.execute("UPDATE afiles SET media_subtype=NULL, live_photo_video_id=NULL
@@ -327,6 +344,7 @@ impl Album {
             file_types: 7,
             small_image_filter: 0,
             excluded_folders: Vec::new(),
+            scan_flags: Self::SCAN_ALL,
         })
     }
 
@@ -354,6 +372,7 @@ impl Album {
             file_types: row.get(17)?,
             small_image_filter: row.get::<_, Option<i64>>(18)?.unwrap_or(0),
             excluded_folders: serde_json::from_str(&row.get::<_, String>(19)?).unwrap_or_default(),
+            scan_flags: row.get::<_, Option<i64>>(20)?.unwrap_or(Self::SCAN_ALL),
         })
     }
 
@@ -361,7 +380,7 @@ impl Album {
     fn fetch(path: &str) -> Result<Option<Self>, String> {
         let conn = open_conn()?;
         let result = conn.query_row(
-            "SELECT id, name, path, created_at, modified_at, display_order_id, cover_file_id, description, indexed, total, skipped_count, skipped_size, failed_count, failed_size, merged_count, merged_size, last_scan_time, file_types, small_image_filter, excluded_folders
+            "SELECT id, name, path, created_at, modified_at, display_order_id, cover_file_id, description, indexed, total, skipped_count, skipped_size, failed_count, failed_size, merged_count, merged_size, last_scan_time, file_types, small_image_filter, excluded_folders, COALESCE(scan_flags, 3)
             FROM albums WHERE path = ?1",
             params![path],
             Self::from_row
@@ -493,7 +512,7 @@ impl Album {
         let conn = open_conn()?;
 
         let query =
-            "SELECT id, name, path, created_at, modified_at, display_order_id, cover_file_id, description, indexed, total, skipped_count, skipped_size, failed_count, failed_size, merged_count, merged_size, last_scan_time, file_types, small_image_filter, excluded_folders
+            "SELECT id, name, path, created_at, modified_at, display_order_id, cover_file_id, description, indexed, total, skipped_count, skipped_size, failed_count, failed_size, merged_count, merged_size, last_scan_time, file_types, small_image_filter, excluded_folders, COALESCE(scan_flags, 3)
             FROM albums
             ORDER BY display_order_id ASC";
 
@@ -519,7 +538,7 @@ impl Album {
     pub fn get_album_by_id(id: i64) -> Result<Self, String> {
         let conn = open_conn()?;
         let result = conn.query_row(
-            "SELECT id, name, path, created_at, modified_at, display_order_id, cover_file_id, description, indexed, total, skipped_count, skipped_size, failed_count, failed_size, merged_count, merged_size, last_scan_time, file_types, small_image_filter, excluded_folders
+            "SELECT id, name, path, created_at, modified_at, display_order_id, cover_file_id, description, indexed, total, skipped_count, skipped_size, failed_count, failed_size, merged_count, merged_size, last_scan_time, file_types, small_image_filter, excluded_folders, COALESCE(scan_flags, 3)
             FROM albums WHERE id = ?1",
             params![id],
             Self::from_row
@@ -1737,6 +1756,137 @@ pub struct ACollectionSelectionCount {
     pub count: i64,
 }
 
+#[derive(Debug, Clone)]
+struct CollectionDedupeMeta {
+    size: i64,
+    mtime: i64,
+    path: String,
+    pixels: i64,
+    album_id: i64,
+    file_type: i64,
+}
+
+#[derive(Default)]
+struct CollectionVisualIndex {
+    bands: [HashMap<u16, Vec<i64>>; 4],
+    sigs: HashMap<i64, (f32, u64)>,
+    rgb: HashMap<i64, Vec<u8>>,
+}
+
+impl CollectionVisualIndex {
+    const DHASH_MAX_DIST: u32 = 4;
+    const PREVIEW_SIDE: u32 = 128;
+    const MAX_RGB_RMS: u64 = 5;
+
+    fn signature(img: &image::DynamicImage) -> Option<(f32, u64)> {
+        let (w, h) = img.dimensions();
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let aspect = w as f32 / h as f32;
+        let gray = img
+            .resize_exact(9, 8, image::imageops::FilterType::Triangle)
+            .to_luma8();
+        let mut dhash = 0u64;
+        for y in 0..8u32 {
+            for x in 0..8u32 {
+                if gray.get_pixel(x, y)[0] > gray.get_pixel(x + 1, y)[0] {
+                    dhash |= 1u64 << (y * 8 + x);
+                }
+            }
+        }
+        Some((aspect, dhash))
+    }
+
+    fn rgb_pixels(img: &image::DynamicImage) -> Vec<u8> {
+        img.resize_exact(
+            Self::PREVIEW_SIDE,
+            Self::PREVIEW_SIDE,
+            image::imageops::FilterType::Triangle,
+        )
+        .into_rgb8()
+        .into_raw()
+    }
+
+    fn insert_sig(&mut self, file_id: i64, aspect: f32, dhash: u64) {
+        self.sigs.insert(file_id, (aspect, dhash));
+        for band in 0..4usize {
+            let key = ((dhash >> (band * 16)) & 0xFFFF) as u16;
+            self.bands[band].entry(key).or_default().push(file_id);
+        }
+    }
+
+    fn is_visual_duplicate_or_insert<F>(
+        &mut self,
+        file_id: i64,
+        bytes: &[u8],
+        mut load_kept_bytes: F,
+    ) -> bool
+    where
+        F: FnMut(i64) -> Option<Vec<u8>>,
+    {
+        let Ok(img) = image::load_from_memory(bytes) else {
+            return false;
+        };
+        let Some((aspect, dhash)) = Self::signature(&img) else {
+            return false;
+        };
+
+        let mut candidates: Vec<i64> = Vec::new();
+        for band in 0..4usize {
+            let key = ((dhash >> (band * 16)) & 0xFFFF) as u16;
+            if let Some(ids) = self.bands[band].get(&key) {
+                for &kept_id in ids {
+                    if !candidates.contains(&kept_id) {
+                        candidates.push(kept_id);
+                    }
+                }
+            }
+        }
+
+        let mut current_rgb: Option<Vec<u8>> = None;
+        for kept_id in candidates {
+            let Some(&(kept_aspect, kept_dhash)) = self.sigs.get(&kept_id) else {
+                continue;
+            };
+            if (dhash ^ kept_dhash).count_ones() > Self::DHASH_MAX_DIST {
+                continue;
+            }
+            if (aspect / kept_aspect - 1.0).abs() > 0.01 {
+                continue;
+            }
+            if !self.rgb.contains_key(&kept_id) {
+                if let Some(kept_bytes) = load_kept_bytes(kept_id) {
+                    if let Ok(kept_img) = image::load_from_memory(&kept_bytes) {
+                        self.rgb.insert(kept_id, Self::rgb_pixels(&kept_img));
+                    }
+                }
+            }
+            let Some(kept_rgb) = self.rgb.get(&kept_id) else {
+                continue;
+            };
+            let rgb = current_rgb.get_or_insert_with(|| Self::rgb_pixels(&img));
+            if kept_rgb.len() != rgb.len() {
+                continue;
+            }
+            let sq_err: u64 = rgb
+                .iter()
+                .zip(kept_rgb.iter())
+                .map(|(a, b)| u64::from(a.abs_diff(*b)).pow(2))
+                .sum();
+            if sq_err <= Self::MAX_RGB_RMS.pow(2) * rgb.len() as u64 {
+                return true;
+            }
+        }
+
+        self.insert_sig(file_id, aspect, dhash);
+        if let Some(rgb) = current_rgb {
+            self.rgb.insert(file_id, rgb);
+        }
+        false
+    }
+}
+
 impl ACollection {
     fn now_ts() -> i64 {
         SystemTime::now()
@@ -1874,7 +2024,10 @@ impl ACollection {
 
     /// Count visible files for every collection in one grouped query.
     pub fn get_counts() -> Result<HashMap<i64, i64>, String> {
-        let conn = open_conn()?;
+        Self::get_counts_on(&*open_conn()?)
+    }
+
+    pub(crate) fn get_counts_on(conn: &Connection) -> Result<HashMap<i64, i64>, String> {
         let query = format!(
             "SELECT cf.collection_id, COUNT(DISTINCT a.id)
              FROM acollections_files cf
@@ -1886,10 +2039,11 @@ impl ACollection {
             AFile::album_filter_sql("a"),
             AFile::search_exclusion_condition("b"),
             AFile::hidden_filters_condition_with_bypass(
-                Some(&conn),
+                Some(conn),
                 "a",
                 "b",
                 HiddenFilterBypass {
+                    albums: true,
                     all_collections: true,
                     ..Default::default()
                 },
@@ -1995,59 +2149,208 @@ impl ACollection {
         Ok(changed)
     }
 
+    fn load_collection_dedupe_meta(
+        conn: &Connection,
+        file_ids: &[i64],
+    ) -> Result<HashMap<i64, CollectionDedupeMeta>, String> {
+        let mut out = HashMap::new();
+        for chunk in file_ids.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT a.id, COALESCE(a.size, 0), COALESCE(a.modified_at, 0),
+                        f.path || '/' || a.name,
+                        COALESCE(a.width, 0) * COALESCE(a.height, 0),
+                        COALESCE(f.album_id, 0),
+                        COALESCE(a.file_type, 0)
+                 FROM afiles a
+                 JOIN afolders f ON f.id = a.folder_id
+                 WHERE a.id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params_from_iter(chunk.iter()), |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        CollectionDedupeMeta {
+                            size: row.get(1)?,
+                            mtime: row.get(2)?,
+                            path: row.get(3)?,
+                            pixels: row.get(4)?,
+                            album_id: row.get(5)?,
+                            file_type: row.get(6)?,
+                        },
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (id, meta) = row.map_err(|e| e.to_string())?;
+                out.insert(id, meta);
+            }
+        }
+        Ok(out)
+    }
+
+    fn load_thumb_bytes_on(
+        conn: &Connection,
+        file_id: i64,
+        meta: &CollectionDedupeMeta,
+        library_id: &str,
+    ) -> Option<Vec<u8>> {
+        if !matches!(meta.file_type, 1 | 3) {
+            return None;
+        }
+        let row: Option<(i64, Option<Vec<u8>>, Option<String>)> = conn
+            .query_row(
+                "SELECT error_code, thumb_data, thumb_key FROM athumbs WHERE file_id = ?1",
+                params![file_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let (error_code, thumb_data, thumb_key) = row?;
+        if error_code != 0 {
+            return None;
+        }
+        if let Some(bytes) = thumb_data.filter(|b| !b.is_empty()) {
+            return Some(bytes);
+        }
+        let key = thumb_key.filter(|k| !k.is_empty())?;
+        if library_id.is_empty() || meta.album_id <= 0 {
+            return None;
+        }
+        let extension = if t_image::should_use_png_thumbnail(&meta.path) {
+            "png"
+        } else {
+            "jpg"
+        };
+        AThumb::read_thumb_cache_bytes(library_id, meta.album_id, &key, extension)
+            .ok()
+            .flatten()
+            .filter(|b| !b.is_empty())
+    }
+
+    fn load_exact_copy_groups(
+        conn: &Connection,
+        file_ids: &[i64],
+    ) -> HashMap<i64, (i64, bool)> {
+        let mut out = HashMap::new();
+        for chunk in file_ids.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT sgi.file_id, sgi.group_id, COALESCE(sgi.is_keep, 0)
+                 FROM similarity_group_items sgi
+                 JOIN similarity_groups sg ON sg.id = sgi.group_id
+                 JOIN similarity_scans ss ON ss.id = sg.scan_id
+                 WHERE ss.scope_key LIKE '%|exact' AND sgi.file_id IN ({placeholders})"
+            );
+            let Ok(mut stmt) = conn.prepare(&sql) else {
+                return out;
+            };
+            let Ok(rows) = stmt.query_map(params_from_iter(chunk.iter()), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)? != 0,
+                ))
+            }) else {
+                return out;
+            };
+            for row in rows.flatten() {
+                out.insert(row.0, (row.1, row.2));
+            }
+        }
+        out
+    }
+
+    fn resolve_content_hash(
+        conn: &Connection,
+        file_id: i64,
+        size: i64,
+        mtime: i64,
+        path: &str,
+    ) -> Option<String> {
+        if size <= 0 {
+            return None;
+        }
+        if let Ok(Some(cached)) = conn
+            .query_row(
+                "SELECT hash FROM file_hashes WHERE file_id = ?1 AND file_size = ?2 AND mtime = ?3",
+                params![file_id, size, mtime],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+        {
+            return Some(cached);
+        }
+
+        let local_path = if crate::t_photos_source::is_photos_path(path) {
+            crate::t_photos_source::lookup(path)
+                .and_then(|source| crate::t_photos_source::media_path(&source).ok().flatten())
+                .map(|p| p.to_string_lossy().into_owned())?
+        } else if crate::t_utils::is_cloud_only_path(path) {
+            return None;
+        } else {
+            path.to_string()
+        };
+
+        let hash = crate::t_dedup::compute_blake3_hash(&local_path).ok()?;
+        let now = Self::now_ts();
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO file_hashes (file_id, hash, file_size, mtime, computed_at)
+             SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM afiles WHERE id = ?1)",
+            params![file_id, hash, size, mtime, now],
+        );
+        Some(hash)
+    }
+
     pub fn add_files(collection_id: i64, file_ids: Vec<i64>) -> Result<(Vec<i64>, Vec<i64>), String> {
-        let unique_file_ids: Vec<i64> = file_ids
-            .into_iter()
-            .filter(|id| *id > 0)
-            .collect::<HashSet<i64>>()
-            .into_iter()
-            .collect();
+        let mut conn = open_conn()?;
+        Self::add_files_on(&mut conn, collection_id, file_ids)
+    }
+
+    pub(crate) fn add_files_on(
+        conn: &mut Connection,
+        collection_id: i64,
+        file_ids: Vec<i64>,
+    ) -> Result<(Vec<i64>, Vec<i64>), String> {
+        // Preserve caller order while deduplicating repeated IDs in the request.
+        let mut seen_input = HashSet::new();
+        let mut unique_file_ids = Vec::new();
+        for id in file_ids {
+            if id > 0 && seen_input.insert(id) {
+                unique_file_ids.push(id);
+            }
+        }
         if unique_file_ids.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
 
-        let mut conn = open_conn()?;
-        Self::ensure_exists(&conn, collection_id)?;
+        Self::ensure_exists(conn, collection_id)?;
 
-        // Find which file ids already exist in this collection
-        let placeholders = unique_file_ids
-            .iter()
-            .map(|_| "?")
-            .collect::<Vec<_>>()
-            .join(",");
-        let existing_sql = format!(
-            "SELECT file_id FROM acollections_files WHERE collection_id = ?1 AND file_id IN ({})",
-            placeholders
-        );
-        let mut params_for_existing: Vec<Box<dyn rusqlite::types::ToSql>> =
-            vec![Box::new(collection_id)];
-        for id in &unique_file_ids {
-            params_for_existing.push(Box::new(*id));
-        }
         let existing: HashSet<i64> = {
-            let mut stmt = conn.prepare(&existing_sql).map_err(|e| e.to_string())?;
-            let param_refs: Vec<&dyn rusqlite::types::ToSql> =
-                params_for_existing.iter().map(|p| p.as_ref()).collect();
-            let rows = stmt
-                .query_map(&param_refs[..], |row| row.get::<_, i64>(0))
+            let mut stmt = conn
+                .prepare("SELECT file_id FROM acollections_files WHERE collection_id = ?1")
                 .map_err(|e| e.to_string())?;
-            let mut set = HashSet::new();
-            for row in rows {
-                set.insert(row.map_err(|e| e.to_string())?);
-            }
-            set
+            let rows = stmt
+                .query_map(params![collection_id], |row| row.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<HashSet<_>, _>>().map_err(|e| e.to_string())?
         };
 
-        let new_file_ids: Vec<i64> = unique_file_ids
-            .iter()
-            .filter(|id| !existing.contains(id))
-            .copied()
-            .collect();
-        let skipped_file_ids: Vec<i64> = unique_file_ids
-            .iter()
-            .filter(|id| existing.contains(id))
-            .copied()
-            .collect();
+        let mut new_file_ids = Vec::new();
+        let mut skipped_file_ids = Vec::new();
+        for id in unique_file_ids {
+            if existing.contains(&id) {
+                skipped_file_ids.push(id);
+            } else {
+                new_file_ids.push(id);
+            }
+        }
 
         if new_file_ids.is_empty() {
             return Ok((Vec::new(), skipped_file_ids));
@@ -2075,6 +2378,124 @@ impl ACollection {
         .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok((added_file_ids, skipped_file_ids))
+    }
+
+    /// Automatically removes duplicate entries from an existing collection
+    /// (never deletes files from disk). Keeps the highest-quality / earliest-added copy.
+    pub fn dedupe(collection_id: i64) -> Result<Vec<i64>, String> {
+        let mut conn = open_conn()?;
+        Self::dedupe_on(&mut conn, collection_id)
+    }
+
+    pub(crate) fn dedupe_on(conn: &mut Connection, collection_id: i64) -> Result<Vec<i64>, String> {
+        Self::ensure_exists(conn, collection_id)?;
+
+        let members: Vec<(i64, i64)> = {
+            let mut stmt = conn
+                .prepare("SELECT file_id, COALESCE(added_at, 0) FROM acollections_files WHERE collection_id = ?1")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![collection_id], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
+        if members.len() < 2 {
+            return Ok(Vec::new());
+        }
+
+        let member_ids: Vec<i64> = members.iter().map(|(id, _)| *id).collect();
+        let meta = Self::load_collection_dedupe_meta(conn, &member_ids)?;
+        let exact_groups = Self::load_exact_copy_groups(conn, &member_ids);
+        let library_id = t_config::current_library_id().unwrap_or_default();
+
+        let mut size_counts: HashMap<i64, usize> = HashMap::new();
+        for id in &member_ids {
+            if let Some(m) = meta.get(id) {
+                if m.size > 0 {
+                    *size_counts.entry(m.size).or_insert(0) += 1;
+                }
+            }
+        }
+
+        // Rank preferred keeper first: exact-copy keeper flag, resolution, file size, earliest added, lowest ID.
+        let mut ranked = members;
+        ranked.sort_by(|&(id_a, added_a), &(id_b, added_b)| {
+            let keep_a = exact_groups.get(&id_a).map(|(_, k)| *k).unwrap_or(false);
+            let keep_b = exact_groups.get(&id_b).map(|(_, k)| *k).unwrap_or(false);
+            let (size_a, px_a) = meta.get(&id_a).map(|m| (m.size, m.pixels)).unwrap_or((0, 0));
+            let (size_b, px_b) = meta.get(&id_b).map(|m| (m.size, m.pixels)).unwrap_or((0, 0));
+            keep_b
+                .cmp(&keep_a)
+                .then_with(|| px_b.cmp(&px_a))
+                .then_with(|| size_b.cmp(&size_a))
+                .then_with(|| added_a.cmp(&added_b))
+                .then_with(|| id_a.cmp(&id_b))
+        });
+
+        let mut seen_hashes: HashSet<(i64, String)> = HashSet::new();
+        let mut seen_exact_groups: HashSet<i64> = HashSet::new();
+        let mut visual_index = CollectionVisualIndex::default();
+        let mut duplicate_ids = Vec::new();
+        for (id, _) in ranked {
+            let exact_group = exact_groups.get(&id).map(|(g, _)| *g);
+            if exact_group.is_some_and(|g| seen_exact_groups.contains(&g)) {
+                duplicate_ids.push(id);
+                continue;
+            }
+            let content_key = meta.get(&id).and_then(|m| {
+                if m.size > 0 && size_counts.get(&m.size).copied().unwrap_or(0) > 1 {
+                    Self::resolve_content_hash(conn, id, m.size, m.mtime, &m.path).map(|h| (m.size, h))
+                } else {
+                    None
+                }
+            });
+            if content_key.as_ref().is_some_and(|key| seen_hashes.contains(key)) {
+                duplicate_ids.push(id);
+                continue;
+            }
+            let visual_thumb = meta
+                .get(&id)
+                .and_then(|m| Self::load_thumb_bytes_on(conn, id, m, &library_id));
+            if let Some(bytes) = visual_thumb.as_deref() {
+                let is_dup = visual_index.is_visual_duplicate_or_insert(id, bytes, |kept_id| {
+                    meta.get(&kept_id)
+                        .and_then(|m| Self::load_thumb_bytes_on(conn, kept_id, m, &library_id))
+                });
+                if is_dup {
+                    duplicate_ids.push(id);
+                    continue;
+                }
+            }
+            if let Some(group_id) = exact_group {
+                seen_exact_groups.insert(group_id);
+            }
+            if let Some(key) = content_key {
+                seen_hashes.insert(key);
+            }
+        }
+
+        if duplicate_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let now = Self::now_ts();
+        for file_id in &duplicate_ids {
+            tx.execute(
+                "DELETE FROM acollections_files WHERE collection_id = ?1 AND file_id = ?2",
+                params![collection_id, file_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.execute(
+            "UPDATE acollections SET updated_at = ?1 WHERE id = ?2",
+            params![now, collection_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(duplicate_ids)
     }
 
     pub fn remove_files(collection_id: i64, file_ids: Vec<i64>) -> Result<usize, String> {
@@ -2413,6 +2834,7 @@ const GROUP_BY_CAMERA: i64 = 6;
 const GROUP_BY_LENS: i64 = 7;
 const GROUP_BY_DATE_YEAR: i64 = 8;
 const GROUP_BY_FILE_TYPE: i64 = 9;
+const GROUP_BY_LIBRARY_SCOPE: i64 = 11;
 
 /// What a search phrase says beyond its visual content: "videos" narrows to video,
 /// "concert"/"festival" pulls in those events (and scanned live-music clips), and an
@@ -6158,14 +6580,19 @@ impl AFile {
             sql_params.push(Box::new(params.person_id));
         }
 
+        let in_explicit_collection =
+            collection_id.is_some() || params.event_id > 0 || !params.event_kind.is_empty();
         conditions.push(Self::search_exclusion_condition("b"));
         conditions.push(Self::hidden_filters_condition_with_bypass(
             conn,
             "a",
             "b",
             HiddenFilterBypass {
-                albums: !params.search_all_subfolders.is_empty() || !params.search_folder.is_empty(),
-                collection_id,
+                albums: !params.search_all_subfolders.is_empty()
+                    || !params.search_folder.is_empty()
+                    || in_explicit_collection
+                    || params.person_id > 0,
+                collection_id: collection_id.or((params.event_id > 0).then_some(params.event_id)),
                 all_collections: false,
                 tags: params.tag_id > 0 || params.tag_filter.is_some(),
                 person_id: if params.person_id > 0 { Some(params.person_id) } else { None },
@@ -6292,6 +6719,23 @@ impl AFile {
                 "CASE a.file_type WHEN 1 THEN 'image' WHEN 3 THEN 'raw' WHEN 2 THEN 'video' ELSE 'other' END".to_string(),
                 "0".to_string(),
             )),
+            GROUP_BY_LIBRARY_SCOPE => {
+                let hidden_list = Self::active_hidden_filters()
+                    .album_ids
+                    .iter()
+                    .filter(|id| **id > 0)
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let expr = if hidden_list.is_empty() {
+                    "'main'".to_string()
+                } else {
+                    format!(
+                        "CASE WHEN b.album_id IN ({hidden_list}) THEN 'outside' ELSE 'main' END"
+                    )
+                };
+                Some((expr, "0".to_string()))
+            }
             // Includes the removed rating (4) and culling (10) groupings.
             _ => None,
         }
@@ -6322,6 +6766,7 @@ impl AFile {
                 _ => "label COLLATE NOCASE ASC".to_string(),
             },
             GROUP_BY_FILE_TYPE => "CASE group_id WHEN 'image' THEN 0 WHEN 'raw' THEN 1 WHEN 'video' THEN 2 ELSE 3 END".to_string(),
+            GROUP_BY_LIBRARY_SCOPE => "CASE group_id WHEN 'main' THEN 0 ELSE 1 END".to_string(),
             GROUP_BY_LOCATION | GROUP_BY_CAMERA | GROUP_BY_LENS => match category_sort {
                 1 => "CASE WHEN group_id LIKE 'unknown-%' THEN 1 ELSE 0 END, MAX(group_sort) COLLATE NOCASE DESC, label COLLATE NOCASE DESC".to_string(),
                 2 => "CASE WHEN group_id LIKE 'unknown-%' THEN 1 ELSE 0 END, COUNT(*) ASC, label COLLATE NOCASE ASC".to_string(),
@@ -9916,26 +10361,35 @@ pub struct PersonPageRefreshSummary {
 }
 
 impl Person {
-    /// Get all persons with face counts and pre-stored thumbnail
-    /// Optimized: single query, no runtime image processing
-    pub fn get_all(sort: i64) -> Result<Vec<Self>, String> {
-        let conn = open_conn()?;
-
-        let visible_file_conditions = format!(
+    /// SQL predicates restricting person/face queries to visible files.
+    /// Includes hidden folders ("out of main library") so People/Pets views can
+    /// show every photo of a person across main and out-of-library sections, while
+    /// still honoring hidden collections, tags, smart collections, and exclusions.
+    pub(crate) fn visible_file_conditions(conn: &Connection) -> String {
+        format!(
             "{} AND {} AND {} AND {}",
             AFile::album_filter_sql("a"),
             AFile::search_exclusion_condition("b"),
             AFile::hidden_filters_condition_with_bypass(
-                Some(&*conn),
+                Some(conn),
                 "a",
                 "b",
                 HiddenFilterBypass {
+                    albums: true,
                     all_persons: true,
                     ..Default::default()
                 },
             ),
             AFile::live_photo_companion_exclusion_condition(),
-        );
+        )
+    }
+
+    /// Get all persons with face counts and pre-stored thumbnail
+    /// Optimized: single query, no runtime image processing
+    pub fn get_all(sort: i64) -> Result<Vec<Self>, String> {
+        let conn = open_conn()?;
+
+        let visible_file_conditions = Self::visible_file_conditions(&conn);
         let order_clause = match sort {
             1 => "p.name DESC",
             2 => "count ASC, p.name ASC",
@@ -10033,21 +10487,7 @@ impl Person {
                 .replace('%', "\\%")
                 .replace('_', "\\_")
         );
-        let visible_file_conditions = format!(
-            "{} AND {} AND {} AND {}",
-            AFile::album_filter_sql("a"),
-            AFile::search_exclusion_condition("b"),
-            AFile::hidden_filters_condition_with_bypass(
-                Some(conn),
-                "a",
-                "b",
-                HiddenFilterBypass {
-                    all_persons: true,
-                    ..Default::default()
-                },
-            ),
-            AFile::live_photo_companion_exclusion_condition(),
-        );
+        let visible_file_conditions = Self::visible_file_conditions(conn);
         let kind = PersonKind::parse(request.kind.as_deref()).as_str();
         let visible_person_condition = format!(
             "p.kind = '{kind}' AND EXISTS (SELECT 1 FROM faces f JOIN afiles a ON a.id = f.file_id JOIN afolders b ON b.id = a.folder_id WHERE f.person_id = p.id{})",
@@ -10689,21 +11129,7 @@ impl Person {
             return Ok(None);
         }
 
-        let visible_file_conditions = format!(
-            "{} AND {} AND {} AND {}",
-            AFile::album_filter_sql("a"),
-            AFile::search_exclusion_condition("b"),
-            AFile::hidden_filters_condition_with_bypass(
-                Some(&*conn),
-                "a",
-                "b",
-                HiddenFilterBypass {
-                    all_persons: true,
-                    ..Default::default()
-                },
-            ),
-            AFile::live_photo_companion_exclusion_condition(),
-        );
+        let visible_file_conditions = Self::visible_file_conditions(conn);
         let query = format!(
             "SELECT p.id, p.name,
                     (SELECT COUNT(DISTINCT a.id)
@@ -10924,21 +11350,7 @@ impl Person {
         }
 
         // 7. Compute updated visible file count for the merged target person
-        let visible_file_conditions = format!(
-            "{} AND {} AND {} AND {}",
-            AFile::album_filter_sql("a"),
-            AFile::search_exclusion_condition("b"),
-            AFile::hidden_filters_condition_with_bypass(
-                Some(&*tx),
-                "a",
-                "b",
-                HiddenFilterBypass {
-                    all_persons: true,
-                    ..Default::default()
-                },
-            ),
-            AFile::live_photo_companion_exclusion_condition(),
-        );
+        let visible_file_conditions = Self::visible_file_conditions(&tx);
         let visible_count: i64 = tx
             .query_row(
                 &format!(
@@ -12016,7 +12428,13 @@ impl Face {
     /// ones, or every image (`include_scanned`) when rescanning for faces missed earlier.
     /// Image files to scan as (id, path, upright width, upright height, in-app rotation).
     pub fn get_image_files_for_faces(include_scanned: bool) -> Result<Vec<(i64, String, i64, i64, i64)>, String> {
-        let conn = open_conn()?;
+        Self::get_image_files_for_faces_on(&*open_conn()?, include_scanned)
+    }
+
+    pub(crate) fn get_image_files_for_faces_on(
+        conn: &Connection,
+        include_scanned: bool,
+    ) -> Result<Vec<(i64, String, i64, i64, i64)>, String> {
         let scanned_filter = if include_scanned {
             ""
         } else {
@@ -12026,10 +12444,13 @@ impl Face {
             "SELECT a.id, f.path || '/' || a.name as file_path, a.width, a.height, IFNULL(a.rotate, 0)
              FROM afiles a
              JOIN afolders f ON a.folder_id = f.id
+             JOIN albums al ON al.id = f.album_id
              WHERE a.file_type = 1
                {scanned_filter}
+               AND (COALESCE(al.scan_flags, 3) & {}) != 0
                AND a.width IS NOT NULL AND a.height IS NOT NULL
-             ORDER BY a.id"
+             ORDER BY a.id",
+            Album::SCAN_FACES
         );
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
 
@@ -12066,7 +12487,14 @@ impl Face {
         // Count processed files (has_faces > 0)
         let processed: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM afiles WHERE has_faces > 0 AND file_type = 1",
+                &format!(
+                    "SELECT COUNT(*) FROM afiles a
+                     JOIN afolders b ON b.id = a.folder_id
+                     JOIN albums al ON al.id = b.album_id
+                     WHERE a.has_faces > 0 AND a.file_type = 1
+                       AND (COALESCE(al.scan_flags, 3) & {}) != 0",
+                    Album::SCAN_FACES
+                ),
                 [],
                 |row| row.get(0),
             )
@@ -12085,15 +12513,16 @@ impl Face {
     pub fn get_stats_full() -> Result<(usize, usize, usize, usize), String> {
         let conn = open_conn()?;
         let visible_file_conditions = format!(
-            "{} AND {} AND {}",
+            "{} AND {} AND {} AND (COALESCE(al.scan_flags, 3) & {}) != 0",
             AFile::album_filter_sql("a"),
             AFile::search_exclusion_condition("b"),
             AFile::live_photo_companion_exclusion_condition(),
+            Album::SCAN_FACES,
         );
 
         let total: i64 = conn
             .query_row(
-                &format!("SELECT COUNT(*) FROM afiles a JOIN afolders b ON b.id = a.folder_id WHERE a.file_type = 1{}", visible_file_conditions),
+                &format!("SELECT COUNT(*) FROM afiles a JOIN afolders b ON b.id = a.folder_id JOIN albums al ON al.id = b.album_id WHERE a.file_type = 1{}", visible_file_conditions),
                 [],
                 |row| row.get(0),
             )
@@ -12101,7 +12530,7 @@ impl Face {
 
         let processed: i64 = conn
             .query_row(
-                &format!("SELECT COUNT(*) FROM afiles a JOIN afolders b ON b.id = a.folder_id WHERE a.has_faces > 0 AND a.file_type = 1{}", visible_file_conditions),
+                &format!("SELECT COUNT(*) FROM afiles a JOIN afolders b ON b.id = a.folder_id JOIN albums al ON al.id = b.album_id WHERE a.has_faces > 0 AND a.file_type = 1{}", visible_file_conditions),
                 [],
                 |row| row.get(0),
             )
@@ -12109,13 +12538,13 @@ impl Face {
 
         let faces: i64 = conn
             .query_row(
-                &format!("SELECT COUNT(*) FROM faces f JOIN afiles a ON a.id = f.file_id JOIN afolders b ON b.id = a.folder_id WHERE {}", visible_file_conditions.trim_start_matches(" AND ")),
+                &format!("SELECT COUNT(*) FROM faces f JOIN afiles a ON a.id = f.file_id JOIN afolders b ON b.id = a.folder_id JOIN albums al ON al.id = b.album_id WHERE {}", visible_file_conditions.trim_start_matches(" AND ")),
                 [],
                 |row| row.get(0),
             )
             .unwrap_or(0);
 
-        let unprocessed = total - processed;
+        let unprocessed = (total - processed).max(0);
 
         Ok((
             total as usize,
@@ -13387,6 +13816,7 @@ mod album_filter_tests {
         conn.execute_batch("ALTER TABLE albums ADD COLUMN name TEXT DEFAULT '';
             ALTER TABLE albums ADD COLUMN description TEXT DEFAULT '';
             ALTER TABLE albums ADD COLUMN indexed INTEGER DEFAULT 10;
+            ALTER TABLE albums ADD COLUMN scan_flags INTEGER NOT NULL DEFAULT 3;
             ALTER TABLE afiles ADD COLUMN media_subtype TEXT;
             UPDATE afiles SET media_subtype='raw_jpeg_pair' WHERE id=13;").unwrap();
         conn
@@ -13623,22 +14053,29 @@ mod album_filter_tests {
     #[test]
     fn album_filters_save_is_atomic_and_preserves_metadata_on_reinclusion() {
         let mut conn = fixture();
-        Album::edit_on(&mut conn,1,"Album","Description",1,320,&["Exports".into()]).unwrap();
+        Album::edit_on(&mut conn,1,"Album","Description",1,320,&["Exports".into()],Album::SCAN_AI).unwrap();
         assert_eq!(conn.query_row("SELECT indexed FROM albums WHERE id=1", [], |row| row.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(conn.query_row("SELECT scan_flags FROM albums WHERE id=1", [], |row| row.get::<_,i64>(0)).unwrap(),Album::SCAN_AI);
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM afiles", [], |row| row.get::<_,i64>(0)).unwrap(),15);
         assert!(conn.query_row("SELECT live_photo_video_id FROM afiles WHERE id=13", [], |row| row.get::<_,Option<i64>>(0)).unwrap().is_none());
-        Album::edit_on(&mut conn,1,"Album","Description",7,0,&[]).unwrap();
+        Album::edit_on(&mut conn,1,"Album","Description",7,0,&[],Album::SCAN_ALL).unwrap();
         assert_eq!(conn.query_row("SELECT format_label FROM afiles WHERE id=13", [], |row| row.get::<_,String>(0)).unwrap(),"kept");
         assert!(visible(&conn).contains(&13));
+        // Updating scan_flags alone does not reset indexed progress.
+        conn.execute("UPDATE albums SET indexed=15 WHERE id=1", []).unwrap();
+        Album::edit_on(&mut conn,1,"Album","Description",7,0,&[],0).unwrap();
+        assert_eq!(conn.query_row("SELECT indexed, scan_flags FROM albums WHERE id=1", [], |row| Ok((row.get::<_,i64>(0)?, row.get::<_,i64>(1)?))).unwrap(), (15, 0));
     }
 
     #[test]
     fn album_filters_reject_invalid_scope_without_touching_database() {
-        assert!(Album::edit(1,"name","",0,0,&[]).is_err());
-        assert!(Album::edit(1,"name","",8,0,&[]).is_err());
-        assert!(Album::edit(1,"name","",7,200,&[]).is_err());
+        assert!(Album::edit(1,"name","",0,0,&[],Album::SCAN_ALL).is_err());
+        assert!(Album::edit(1,"name","",8,0,&[],Album::SCAN_ALL).is_err());
+        assert!(Album::edit(1,"name","",7,200,&[],Album::SCAN_ALL).is_err());
+        assert!(Album::edit(1,"name","",7,0,&[],-1).is_err());
+        assert!(Album::edit(1,"name","",7,0,&[],4).is_err());
         for path in ["", ".", "..", "../sibling", "parent/child", "parent\\child", "/absolute"] {
-            assert!(Album::edit(1,"name","",7,0,&[path.into()]).is_err());
+            assert!(Album::edit(1,"name","",7,0,&[path.into()],Album::SCAN_ALL).is_err());
         }
     }
 }
@@ -14554,19 +14991,74 @@ mod hidden_album_tests {
             assert_eq!(query_person_counts(), vec![(1, 2), (2, 1)]);
         }
 
-        // 2. Hide folder (album 2): library views see 1 & 2, direct folder browse sees 3
+        // 2. Hide folder (album 2): library views see 1 & 2, direct folder browse sees 3,
+        //    and explicit collections containing file 3 still show and count file 3!
         {
+            conn.execute_batch(
+                "INSERT INTO acollections VALUES (51, 'Childhood');
+                 INSERT INTO acollections_files VALUES (51, 3, 1700200000);",
+            )
+            .unwrap();
             let _guard = with_test_hidden_filters(t_config::HiddenFilters {
                 album_ids: vec![2],
                 ..Default::default()
             });
             assert_eq!(query_ids("", 0, None), vec![1, 2]);
             assert_eq!(query_ids("/family", 0, None), vec![3]);
+            assert_eq!(query_ids("", 0, Some(51)), vec![3]);
+            let collection_counts = ACollection::get_counts_on(&conn).unwrap();
+            assert_eq!(collection_counts.get(&51), Some(&1));
             let counts = AFile::get_library_visible_counts_on_with_hidden(&conn, true).unwrap();
             assert_eq!(counts.all, 2);
             let unfiltered = AFile::get_library_visible_counts_on_with_hidden(&conn, false).unwrap();
             assert_eq!(unfiltered.all, 3);
             assert_eq!(query_person_counts(), vec![(1, 1)]);
+
+            // People views include hidden-folder photos (while keeping library clean)
+            // and GROUP_BY_LIBRARY_SCOPE splits them into 'main' and 'outside'.
+            assert_eq!(query_ids_for_person("", 0, None, 1), vec![1, 3]);
+            assert_eq!(query_ids_for_person("", 0, None, 2), vec![3]);
+            let people_page = Person::get_page_on(
+                &conn,
+                &PersonPageRequest {
+                    kind: Some("person".to_string()),
+                    sort: 0,
+                    offset: 0,
+                    limit: 50,
+                    search: String::new(),
+                    refresh_summary: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                people_page.persons.iter().map(|p| (p.id, p.count)).collect::<Vec<_>>(),
+                vec![(1, Some(2)), (2, Some(1))]
+            );
+            let (scope_expr, _) = AFile::group_key_and_sort_expr(GROUP_BY_LIBRARY_SCOPE, 0).unwrap();
+            let scope_order = AFile::group_order_clause_values(GROUP_BY_LIBRARY_SCOPE, 0, 0, 0);
+            let mut scope_stmt = conn
+                .prepare(&format!(
+                    "SELECT group_id, COUNT(*) FROM (
+                        SELECT DISTINCT a.id, {scope_expr} AS group_id
+                        FROM afiles a
+                        JOIN afolders b ON b.id = a.folder_id
+                        JOIN faces f ON f.file_id = a.id
+                        WHERE f.person_id = 1
+                     ) GROUP BY group_id ORDER BY {scope_order}"
+                ))
+                .unwrap();
+            let scopes: Vec<(String, i64)> = scope_stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(scopes, vec![("main".to_string(), 1), ("outside".to_string(), 1)]);
+
+            conn.execute_batch(
+                "DELETE FROM acollections_files WHERE collection_id = 51;
+                 DELETE FROM acollections WHERE id = 51;",
+            )
+            .unwrap();
         }
 
         // 3. Hide collection 50 (contains file 2): library sees 1 & 3, direct collection browse sees 2
@@ -14715,6 +15207,144 @@ mod hidden_album_tests {
             assert_eq!(pets_page.selected_person_visible, Some(true));
             assert_eq!(pets_page.hidden_person_ids, vec![3]);
         }
+    }
+
+    #[test]
+    fn face_scan_query_respects_album_scan_flags() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE albums(id INTEGER PRIMARY KEY, scan_flags INTEGER);
+             INSERT INTO albums VALUES (1, 3), (2, 1), (3, 2), (4, 0);
+             CREATE TABLE afolders(id INTEGER PRIMARY KEY, album_id INTEGER, path TEXT);
+             INSERT INTO afolders VALUES (10, 1, '/all'), (20, 2, '/ai-only'), (30, 3, '/faces-only'), (40, 4, '/none');
+             CREATE TABLE afiles(id INTEGER PRIMARY KEY, folder_id INTEGER, name TEXT, file_type INTEGER,
+                 width INTEGER, height INTEGER, rotate INTEGER, has_faces INTEGER);
+             INSERT INTO afiles VALUES
+                (1, 10, 'a.jpg', 1, 1000, 1000, 0, 0),
+                (2, 20, 'b.jpg', 1, 1000, 1000, 0, 0),
+                (3, 30, 'c.jpg', 1, 1000, 1000, 0, 0),
+                (4, 40, 'd.jpg', 1, 1000, 1000, 0, 0);",
+        )
+        .unwrap();
+        let ids: Vec<i64> = Face::get_image_files_for_faces_on(&conn, false)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.0)
+            .collect();
+        assert_eq!(ids, vec![1, 3]);
+    }
+
+    #[test]
+    fn collection_auto_dedupes_identical_files_and_exact_copies_on_add_and_dedupe() {
+        let dir = std::env::temp_dir().join(format!("lap-col-dedupe-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let bytes_same = b"identical-family-photo-bytes-123456";
+        let bytes_other = b"different-family-photo-bytes-654321"; // same length, different bytes
+        let bytes_heic = b"heic-copy-different-size";
+        fs::write(dir.join("a.jpg"), bytes_same).unwrap();
+        fs::write(dir.join("b.jpg"), bytes_same).unwrap();
+        fs::write(dir.join("c.jpg"), bytes_other).unwrap();
+        fs::write(dir.join("d.heic"), bytes_heic).unwrap();
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        let dir_str = dir.to_string_lossy().to_string();
+        conn.execute_batch(
+            "CREATE TABLE afolders(id INTEGER PRIMARY KEY, album_id INTEGER, path TEXT);
+             CREATE TABLE afiles(id INTEGER PRIMARY KEY, folder_id INTEGER, name TEXT, size INTEGER,
+                 modified_at INTEGER, width INTEGER, height INTEGER, file_type INTEGER DEFAULT 1);
+             CREATE TABLE athumbs(file_id INTEGER PRIMARY KEY, error_code INTEGER, thumb_data BLOB, thumb_key TEXT);
+             CREATE TABLE acollections(id INTEGER PRIMARY KEY, name TEXT, updated_at INTEGER);
+             CREATE TABLE acollections_files(collection_id INTEGER, file_id INTEGER, added_at INTEGER,
+                 PRIMARY KEY(collection_id, file_id));
+             CREATE TABLE file_hashes(file_id INTEGER PRIMARY KEY, hash TEXT, file_size INTEGER,
+                 mtime INTEGER, computed_at INTEGER);
+             CREATE TABLE similarity_scans(id INTEGER PRIMARY KEY, scope_key TEXT);
+             CREATE TABLE similarity_groups(id INTEGER PRIMARY KEY, scan_id INTEGER);
+             CREATE TABLE similarity_group_items(group_id INTEGER, file_id INTEGER, is_keep INTEGER);
+             INSERT INTO acollections VALUES (1, 'Childhood', 0), (2, 'Existing', 0), (3, 'Visual', 0);
+             INSERT INTO similarity_scans VALUES (1, 'library:default|exact');
+             INSERT INTO similarity_groups VALUES (10, 1);
+             INSERT INTO similarity_group_items VALUES (10, 3, 0), (10, 4, 1);",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO afolders VALUES (1, 1, ?1)", params![dir_str]).unwrap();
+        conn.execute(
+            "INSERT INTO afiles(id, folder_id, name, size, modified_at, width, height, file_type) VALUES
+                (1, 1, 'a.jpg', ?1, 100, 1000, 1000, 1),
+                (2, 1, 'b.jpg', ?1, 100, 2000, 2000, 1),
+                (3, 1, 'c.jpg', ?2, 100, 1000, 1000, 1),
+                (4, 1, 'd.heic', ?3, 100, 4000, 3000, 1),
+                (5, 1, 'reencoded_hi.jpg', 50000, 100, 4000, 3000, 1),
+                (6, 1, 'reencoded_lo.jpg', 12000, 100, 1600, 1200, 1),
+                (7, 1, 'distinct.jpg', 15000, 100, 1600, 1200, 1)",
+            params![bytes_same.len() as i64, bytes_other.len() as i64, bytes_heic.len() as i64],
+        )
+        .unwrap();
+
+        // Build two visually identical gradient thumbnails (slightly different RGB values)
+        // plus one distinct thumbnail (opposite gradient) without any similarity_scans entry.
+        let encode_png = |img: &image::RgbImage| -> Vec<u8> {
+            let mut out = Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(img.clone())
+                .write_to(&mut out, ImageFormat::Png)
+                .unwrap();
+            out.into_inner()
+        };
+        let thumb_hi = image::RgbImage::from_fn(64, 48, |x, y| {
+            image::Rgb([(x * 4) as u8, (y * 5) as u8, ((x + y) * 2) as u8])
+        });
+        let thumb_lo = image::RgbImage::from_fn(64, 48, |x, y| {
+            image::Rgb([(x * 4).saturating_add(1) as u8, (y * 5) as u8, ((x + y) * 2) as u8])
+        });
+        let thumb_distinct = image::RgbImage::from_fn(64, 48, |x, y| {
+            image::Rgb([255u8.saturating_sub((x * 4) as u8), (x * 3) as u8, 255u8.saturating_sub((y * 5) as u8)])
+        });
+        conn.execute("INSERT INTO athumbs VALUES (5, 0, ?1, NULL)", params![encode_png(&thumb_hi)]).unwrap();
+        conn.execute("INSERT INTO athumbs VALUES (6, 0, ?1, NULL)", params![encode_png(&thumb_lo)]).unwrap();
+        conn.execute("INSERT INTO athumbs VALUES (7, 0, ?1, NULL)", params![encode_png(&thumb_distinct)]).unwrap();
+
+        // 1. Adding files only skips exact same file_id already in the collection.
+        let (added, skipped) = ACollection::add_files_on(&mut conn, 1, vec![1, 2, 3, 4]).unwrap();
+        assert_eq!(added, vec![1, 2, 3, 4]);
+        assert!(skipped.is_empty());
+        let (added2, skipped2) = ACollection::add_files_on(&mut conn, 1, vec![2, 4]).unwrap();
+        assert!(added2.is_empty());
+        assert_eq!(skipped2, vec![2, 4]);
+
+        // 2. Manual dedupe on a collection containing byte-identical (1, 2) and |exact (3, 4) keeps the better copy (2 and 4).
+        conn.execute_batch(
+            "INSERT INTO acollections_files VALUES (2, 1, 10), (2, 2, 20), (2, 3, 30), (2, 4, 40);",
+        )
+        .unwrap();
+        let removed = ACollection::dedupe_on(&mut conn, 2).unwrap();
+        assert_eq!(removed, vec![1, 3]);
+        let remaining: Vec<i64> = conn
+            .prepare("SELECT file_id FROM acollections_files WHERE collection_id = 2 ORDER BY file_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(remaining, vec![2, 4]);
+
+        // 3. Manual dedupe on a collection with re-encoded/resized visual copies (5, 6) and a distinct photo (7)
+        //    removes the lower-resolution visual copy (6) and keeps 5 and 7 — even with no similarity_scans entry.
+        conn.execute_batch(
+            "INSERT INTO acollections_files VALUES (3, 6, 10), (3, 5, 20), (3, 7, 30);",
+        )
+        .unwrap();
+        let removed_visual = ACollection::dedupe_on(&mut conn, 3).unwrap();
+        assert_eq!(removed_visual, vec![6]);
+        let remaining_visual: Vec<i64> = conn
+            .prepare("SELECT file_id FROM acollections_files WHERE collection_id = 3 ORDER BY file_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(remaining_visual, vec![5, 7]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn setup_person_merge_db() -> Connection {

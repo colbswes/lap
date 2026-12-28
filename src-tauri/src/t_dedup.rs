@@ -523,7 +523,7 @@ fn check_if_needs_hash(conn: &Connection, file: &AFile) -> Result<bool, String> 
     }
 }
 
-fn compute_blake3_hash(path: &str) -> Result<String, io::Error> {
+pub(crate) fn compute_blake3_hash(path: &str) -> Result<String, io::Error> {
     let mut file = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
 

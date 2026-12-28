@@ -38,6 +38,7 @@ const props = withDefaults(defineProps<{
   geometry?: { x: number, y: number, width: number, height: number }[]; // Pre-calculated layout
   contentHeight?: number; // Total height for pre-calculated layout
   transition?: boolean;
+  initialScrollToBottom?: boolean;
 }>(), {
   gridItems: 1,
   direction: 'vertical',
@@ -46,9 +47,10 @@ const props = withDefaults(defineProps<{
   buffer: 2, // Number of rows/cols to buffer
   emitUpdate: false,
   transition: false,
+  initialScrollToBottom: false,
 });
 
-const emit = defineEmits(['update', 'scroll']);
+const emit = defineEmits(['update', 'scroll', 'initial-scroll-applied']);
 
 const scrollerRef = ref<HTMLElement | null>(null);
 const scrollOffset = ref(0);
@@ -288,6 +290,30 @@ let pendingGeometryAnchor: {
   oldStart: number;
 } | null = null;
 
+let stickToBottom = false;
+let applyingStickyBottom = false;
+let lastStickyOffset = 0;
+
+function getMaxScrollOffset(target: HTMLElement) {
+  return isVertical.value
+    ? Math.max(0, target.scrollHeight - target.clientHeight)
+    : Math.max(0, target.scrollWidth - target.clientWidth);
+}
+
+function scrollToEnd() {
+  if (!scrollerRef.value) return;
+  const maxOffset = getMaxScrollOffset(scrollerRef.value);
+  applyingStickyBottom = true;
+  scrollToPosition(maxOffset);
+  lastStickyOffset = scrollOffset.value;
+  applyingStickyBottom = false;
+}
+
+function scrollToBottom() {
+  stickToBottom = true;
+  scrollToEnd();
+}
+
 watch(
   () => props.geometry,
   async (_newGeometry, oldGeometry) => {
@@ -297,6 +323,7 @@ watch(
       !props.geometry ||
       !oldGeometry ||
       props.transition ||
+      stickToBottom ||
       props.geometry.length !== oldGeometry.length ||
       props.geometry.length === 0
     ) {
@@ -356,10 +383,57 @@ watch(
 
 function onScroll(e: Event) {
   const target = e.target as HTMLElement;
-  scrollOffset.value = isVertical.value ? target.scrollTop : target.scrollLeft;
+  const currentOffset = isVertical.value ? target.scrollTop : target.scrollLeft;
+  if (stickToBottom) {
+    const maxOffset = getMaxScrollOffset(target);
+    if (maxOffset - currentOffset <= 2) {
+      lastStickyOffset = currentOffset;
+    } else if (Math.abs(currentOffset - lastStickyOffset) > 2) {
+      stickToBottom = false;
+    }
+  }
+  scrollOffset.value = currentOffset;
   emit('scroll', e);
   // Update event is handled by watcher on visibleRange
 }
+
+watch(
+  scrollOffset,
+  (value) => {
+    if (!stickToBottom || applyingStickyBottom || !scrollerRef.value) return;
+    const maxOffset = getMaxScrollOffset(scrollerRef.value);
+    if (maxOffset - value > 2 && Math.abs(value - lastStickyOffset) > 2) {
+      stickToBottom = false;
+    }
+  },
+  { flush: 'sync' },
+);
+
+watch(
+  [totalSize, containerSize],
+  () => {
+    if (!stickToBottom || props.transition) return;
+    scrollToEnd();
+  },
+  { flush: 'post' },
+);
+
+watch(
+  () => props.transition,
+  (transitioning) => {
+    if (transitioning) stickToBottom = false;
+  },
+);
+
+watch(
+  () => props.initialScrollToBottom,
+  (shouldScroll) => {
+    if (shouldScroll && scrollerRef.value) {
+      scrollToBottom();
+      emit('initial-scroll-applied');
+    }
+  },
+);
 
 function updateContainerSize() {
   if (scrollerRef.value) {
@@ -378,6 +452,10 @@ let resizeObserver: ResizeObserver | null = null;
 
 onMounted(() => {
   updateContainerSize();
+  if (props.initialScrollToBottom) {
+    scrollToBottom();
+    emit('initial-scroll-applied');
+  }
   emitUpdate();
   resizeObserver = new ResizeObserver(updateContainerSize);
   if (scrollerRef.value) {
@@ -400,6 +478,7 @@ function scrollToPosition(value: number) {
 
 defineExpose({
   scrollToPosition, // Simplified exposure
+  scrollToBottom,
   $el: scrollerRef // Expose element to match old interface if needed
 });
 

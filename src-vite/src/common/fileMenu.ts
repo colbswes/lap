@@ -13,6 +13,7 @@ import {
   IconTag,
   IconCopy,
   IconRename,
+  IconRemove,
   IconFileArrowRight,
   IconTrash,
   IconPhotoSearch,
@@ -49,6 +50,7 @@ export const useFileMenuItems = (
     selectionHasCloudOnly?: Ref<boolean>;
     selectionStorageUnavailable?: Ref<boolean>;
     selectionInCollection?: Ref<boolean>;
+    inCollection?: Ref<boolean>;
     selectionFirstFavorite?: Ref<boolean>;
     /** Hide "View in new window" instead of only disabling it. */
     hideViewInNewWindow?: boolean;
@@ -66,7 +68,7 @@ export const useFileMenuItems = (
     // Apple Photos items (APPLE_PHOTOS_ROOT in applePhotos.ts) have no file: edits and deletes
     // go to Photos, while file operations such as rename, move or reveal don't apply.
     if (requiresOriginalAction(action) && String(target?.file_path || '').startsWith('/.lap-apple-photos/')
-      && !['edit', 'trash', 'refresh-file-info'].includes(action)) return true;
+      && !['edit', 'trash', 'refresh-file-info', 'copy-to-folder'].includes(action)) return true;
     return action === 'copy'
       ? isOriginalStorageUnavailable(target)
       : requiresOriginalAction(action) && isOriginalUnavailable(target);
@@ -76,6 +78,9 @@ export const useFileMenuItems = (
     onAction(actionName);
   }, { actionName });
   const shortcut = (actionId: ShortcutActionId) => getShortcutLabel(actionId, DEFAULT_PLATFORM);
+
+  const isInCollection = () => Boolean(options?.inCollection?.value || options?.selectionInCollection?.value);
+  const collectionRemoveShortcut = () => (isMac ? '⌫' : shortcut('file.trash'));
 
   // Resolves a label string against the current locale, or returns the fallback if none was found.
   const menuLabel = ([key, fallback]: readonly [string, string]) =>
@@ -160,13 +165,6 @@ export const useFileMenuItems = (
       ...batchItems.filter(item => item.action?.actionName === 'copy'),
       ...batchItems.filter(item => item.label === translate('menu.file.move_copy')),
       {
-        label: localeMsg.value.menu.file.remove_from_collection,
-        hidden: !options?.selectionInCollection?.value,
-        disabled: selectionCount === 0,
-        action: createAction('remove-selected-from-collection'),
-        hideInSelectionPanel: true,
-      },
-      {
         label: translate('menu.file.not_person', { name: personViewContext.value?.name || '' }),
         hidden: !config.settings.face.enabled || !personViewContext.value,
         disabled: selectionCount === 0,
@@ -186,7 +184,16 @@ export const useFileMenuItems = (
         action: createAction('save-xmp'),
       },
       { label: '-', action: null },
-      ...batchItems.filter(item => item.action?.actionName === 'trash'),
+      ...(isInCollection()
+        ? [{
+            label: localeMsg.value.menu.file.remove_from_collection,
+            icon: markRaw(IconRemove),
+            shortcut: collectionRemoveShortcut(),
+            disabled: selectionCount === 0,
+            action: createAction('remove-selected-from-collection'),
+            hideInSelectionPanel: true,
+          }]
+        : batchItems.filter(item => item.action?.actionName === 'trash')),
     ];
   };
 
@@ -346,12 +353,19 @@ export const useFileMenuItems = (
         ],
       },
       { label: "-", action: null },
-      {
-        label: translate(config.settings.fileDeleteBehavior === 'permanent' ? 'menu.file.delete' : 'msgbox.move_to_trash.title'),
-        icon: markRaw(IconTrash),
-        shortcut: shortcut(config.settings.fileDeleteBehavior === 'permanent' ? 'file.deletePermanently' : 'file.trash'),
-        action: createAction('trash')
-      },
+      ...(isInCollection()
+        ? [{
+            label: localeMsg.value.menu.file.remove_from_collection,
+            icon: markRaw(IconRemove),
+            shortcut: collectionRemoveShortcut(),
+            action: createAction('remove-from-collection'),
+          }]
+        : [{
+            label: translate(config.settings.fileDeleteBehavior === 'permanent' ? 'menu.file.delete' : 'msgbox.move_to_trash.title'),
+            icon: markRaw(IconTrash),
+            shortcut: shortcut(config.settings.fileDeleteBehavior === 'permanent' ? 'file.deletePermanently' : 'file.trash'),
+            action: createAction('trash'),
+          }]),
     ];
     const applyAvailability = (item: any): any => {
       const action = item.action?.actionName || '';

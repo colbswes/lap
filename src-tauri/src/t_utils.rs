@@ -3547,7 +3547,13 @@ fn schedule_synced_file_processing(app_handle: tauri::AppHandle, task: SyncedFil
                 Ok(guard) => guard,
                 Err(_) => return,
             };
-            if album_removal_pending(album_id) || Album::get_album_by_id(album_id).is_err() {
+            if album_removal_pending(album_id) {
+                return;
+            }
+            let Ok(album) = Album::get_album_by_id(album_id) else {
+                return;
+            };
+            if !album.allows_ai_scan() {
                 return;
             }
             if !AFile::is_album_visible(task.file_id).unwrap_or(false) {
@@ -4183,6 +4189,7 @@ struct ThumbnailTask {
     is_heavy: bool,
     processed_already_ready: bool,
     force_regenerate: bool,
+    generate_embedding: bool,
 }
 
 struct FileIndexOutcome {
@@ -4391,6 +4398,7 @@ fn index_single_file(
     prefer_embedded_raw_thumbnail: RawDisplayOptions,
     last_scan_time: i64,
     small_image_filter: i64,
+    allow_ai_scan: bool,
 ) -> Option<FileIndexOutcome> {
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
         let parent_path = Path::new(path_str)
@@ -4417,12 +4425,12 @@ fn index_single_file(
                         let has_embedding = file.has_embedding.unwrap_or(false);
                         let processed_immediately = thumbnail_ready;
                         let search_ready_immediately = match ftype {
-                            1 | 3 => thumbnail_ready && has_embedding,
+                            1 | 3 if allow_ai_scan => thumbnail_ready && has_embedding,
                             _ => false,
                         };
                         let fully_indexed = match ftype {
-                            1 | 3 => search_ready_immediately,
-                            2 => processed_immediately,
+                            1 | 3 if allow_ai_scan => search_ready_immediately,
+                            1 | 2 | 3 => processed_immediately,
                             _ => false,
                         };
 
@@ -4446,6 +4454,7 @@ fn index_single_file(
                                 ),
                                 processed_already_ready: thumbnail_ready,
                                 force_regenerate: needs_thumbnail_regeneration,
+                                generate_embedding: allow_ai_scan,
                             })
                         };
 
@@ -4541,7 +4550,7 @@ async fn process_thumbnail_task(
         });
     }
 
-    if !matches!(task.file_type, 1 | 3) {
+    if !matches!(task.file_type, 1 | 3) || !task.generate_embedding {
         return Ok(true);
     }
 
@@ -4657,8 +4666,9 @@ pub async fn index_album_worker(
         }).map_err(|e| e.to_string())?;
         return Ok(());
     };
+    let allow_ai_scan = album.allows_ai_scan();
     let total_files = image_count + video_count;
-    let search_total = image_count;
+    let search_total = if allow_ai_scan { image_count } else { 0 };
 
     // Resume only when totals match and previous indexed is a valid in-progress value.
     // This avoids breaking normal re-scan behavior after a completed run.
@@ -4797,6 +4807,7 @@ pub async fn index_album_worker(
                     prefer_embedded_raw_thumbnail,
                     current_scan_time,
                     album.small_image_filter,
+                    allow_ai_scan,
                 ) {
                     let file_size = outcome
                         .task
