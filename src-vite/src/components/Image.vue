@@ -2,7 +2,7 @@
   <div
     ref="container"
     class="relative isolate w-full h-full overflow-hidden"
-    :class="isDrawingFace ? 'cursor-crosshair select-none' : 'cursor-default'"
+    :class="isDrawingFace ? 'cursor-crosshair select-none' : (hoveredFaceId !== null ? 'cursor-pointer' : 'cursor-default')"
     style="touch-action: none;"
     @wheel="handleImageWheel"
     @mousemove="onFaceHover"
@@ -132,15 +132,17 @@
           <div
             v-for="corner in FACE_CORNERS"
             :key="corner.key"
-            class="absolute w-1/8 h-1/8"
-            :class="[corner.class, face.person_id === libConfig.person.id && config.main.sidebarIndex === SIDEBAR.PERSON ? 'border-secondary/50' : 'border-white/80']"
+            class="absolute w-1/8 h-1/8 transition-colors"
+            :class="[corner.class, hoveredFaceId === face.id ? 'border-white' : (face.person_id === libConfig.person.id && config.main.sidebarIndex === SIDEBAR.PERSON ? 'border-secondary/50' : 'border-white/80')]"
             :style="corner.style(scale[activeImage])"
           ></div>
 
-          <!-- Name tag on hover -->
+          <!-- Name tag (clickable as well as the face box) -->
           <div
             v-if="showAllFaces || hoveredFaceId === face.id"
-            class="absolute left-1/2 top-full bg-black/65 backdrop-blur-sm text-white text-xs font-medium px-2 py-1 rounded shadow-sm whitespace-nowrap"
+            :data-face-label-id="face.id"
+            class="absolute left-1/2 top-full backdrop-blur-sm text-white text-xs font-medium px-2 py-1 rounded shadow-sm whitespace-nowrap transition-colors"
+            :class="hoveredFaceId === face.id ? 'bg-black/85 ring-1 ring-white/50' : 'bg-black/65'"
             :style="{
               marginTop: `${6 / scale[activeImage]}px`,
               transform: `translateX(-50%) scale(${1 / scale[activeImage]})`,
@@ -280,6 +282,7 @@ import { BBox, RawFace, Face } from '@/common/types';
 import { rawDisplayKey, getRawDisplayOptions, appendRawDisplayParams, type RawPreviewSource, type RawDisplayOptions } from '@/common/rawDisplay';
 import { useI18n } from 'vue-i18n';
 import { useToast } from '@/common/toast';
+import { showFaceUndoToast } from '@/common/faceUndo';
 import { createDragPreview, isWindowDragEdge, startNativeFileDrag } from '@/common/nativeDrag';
 
 import { checkFileAccessibility, isCloudOnlyFile } from '@/common/api';
@@ -1482,25 +1485,60 @@ const FACE_CORNERS = [
 const FACE_CLICK_MAX_MOVE = 4;   // px of movement still treated as a click
 const FACE_CLICK_DELAY_MS = 250; // wait so a double-click can still zoom
 
-let faceMouseDown: { x: number; y: number; faceId: number } | null = null;
+let faceMouseDown: { x: number; y: number; faceId: number; viaLabel: boolean } | null = null;
 let pendingFaceClick: ReturnType<typeof setTimeout> | null = null;
+let assignFaceThumbRequestSeq = 0;
 
 const faceHitTestEnabled = computed(() =>
   showFaceOverlay.value && faces.value.length > 0 && !props.isSlideShow && !isDrawingFace.value
 );
 
-// Smallest face box under the pointer (boxes follow zoom/pan/rotation via their DOM rects).
-function faceAt(clientX: number, clientY: number): number | null {
+// Hit-test visible face name tags first (unambiguous intent), then face boxes (smallest wins).
+function faceHitAt(clientX: number, clientY: number): { id: number; viaLabel: boolean } | null {
   const root = container.value as HTMLElement | null;
   if (!faceHitTestEnabled.value || !root) return null;
-  let best: { id: number; area: number } | null = null;
-  for (const el of root.querySelectorAll<HTMLElement>('[data-face-id]')) {
+
+  let bestLabel: { id: number; area: number } | null = null;
+  for (const el of root.querySelectorAll<HTMLElement>('[data-face-label-id]')) {
     const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
     if (clientX < r.left || clientX > r.right || clientY < r.top || clientY > r.bottom) continue;
     const area = r.width * r.height;
-    if (!best || area < best.area) best = { id: Number(el.dataset.faceId), area };
+    if (!bestLabel || area < bestLabel.area) bestLabel = { id: Number(el.dataset.faceLabelId), area };
   }
-  return best?.id ?? null;
+  if (bestLabel) return { id: bestLabel.id, viaLabel: true };
+
+  let bestBox: { id: number; area: number } | null = null;
+  for (const el of root.querySelectorAll<HTMLElement>('[data-face-id]')) {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    if (clientX < r.left || clientX > r.right || clientY < r.top || clientY > r.bottom) continue;
+    const area = r.width * r.height;
+    if (!bestBox || area < bestBox.area) bestBox = { id: Number(el.dataset.faceId), area };
+  }
+  return bestBox ? { id: bestBox.id, viaLabel: false } : null;
+}
+
+function faceAt(clientX: number, clientY: number): number | null {
+  return faceHitAt(clientX, clientY)?.id ?? null;
+}
+
+function isFaceAtPoint(clientX: number, clientY: number): boolean {
+  return faceHitAt(clientX, clientY) !== null;
+}
+
+function cropFaceThumbnailFromActiveImage(bbox: BBox | null | undefined): string {
+  if (!bbox || !(bbox.width > 0) || !(bbox.height > 0)) return '';
+  const img = imageSize.value[activeImage.value];
+  const refW = props.imageWidth > 0 ? props.imageWidth : img.width;
+  const refH = props.imageHeight > 0 ? props.imageHeight : img.height;
+  if (!refW || !refH) return '';
+  const x = Math.max(0, Math.min(1, bbox.x / refW));
+  const y = Math.max(0, Math.min(1, bbox.y / refH));
+  const width = Math.max(0, Math.min(1 - x, bbox.width / refW));
+  const height = Math.max(0, Math.min(1 - y, bbox.height / refH));
+  if (width <= 0 || height <= 0) return '';
+  return cropDraftThumbnail({ x, y, width, height });
 }
 
 function onFaceHover(event: MouseEvent) {
@@ -1509,6 +1547,7 @@ function onFaceHover(event: MouseEvent) {
 }
 
 function onFaceMouseDown(event: MouseEvent) {
+  if (assignFace.value) return;
   if (isDrawingFace.value) {
     const target = event.target as HTMLElement | null;
     if (target?.closest('[data-face-toolbar]') || target?.closest('[data-raw-preview-controls]')) {
@@ -1527,8 +1566,8 @@ function onFaceMouseDown(event: MouseEvent) {
     window.addEventListener('mouseup', onDrawFaceWindowUp, true);
     return;
   }
-  const faceId = event.button === 0 ? faceAt(event.clientX, event.clientY) : null;
-  faceMouseDown = faceId !== null ? { x: event.clientX, y: event.clientY, faceId } : null;
+  const hit = event.button === 0 ? faceHitAt(event.clientX, event.clientY) : null;
+  faceMouseDown = hit !== null ? { x: event.clientX, y: event.clientY, faceId: hit.id, viaLabel: hit.viaLabel } : null;
 }
 
 function onFaceMouseUp(event: MouseEvent) {
@@ -1538,12 +1577,18 @@ function onFaceMouseUp(event: MouseEvent) {
   }
   const down = faceMouseDown;
   faceMouseDown = null;
-  if (!down || event.button !== 0) return;
+  if (!down || event.button !== 0 || assignFace.value) return;
   if (Math.hypot(event.clientX - down.x, event.clientY - down.y) > FACE_CLICK_MAX_MOVE) return;
   cancelPendingFaceClick();
+  // Open immediately when face mode is active or when clicking the name tag directly;
+  // only defer when clicking an unlabelled box outside face mode so double-click zoom still works.
+  if (down.viaLabel || showAllFaces.value) {
+    openAssignFace(down.faceId);
+    return;
+  }
   pendingFaceClick = setTimeout(() => {
     pendingFaceClick = null;
-    void openAssignFace(down.faceId);
+    openAssignFace(down.faceId);
   }, FACE_CLICK_DELAY_MS);
 }
 
@@ -1552,30 +1597,43 @@ function cancelPendingFaceClick() {
   pendingFaceClick = null;
 }
 
-async function openAssignFace(faceId: number) {
+function openAssignFace(faceId: number) {
   const face = faces.value.find((f: any) => f.id === faceId);
   if (!face) return;
-  const thumbnail = (await getFaceThumbnail(faceId)) || '';
+  const seq = ++assignFaceThumbRequestSeq;
+  const instantThumbnail = cropFaceThumbnailFromActiveImage(face.bbox);
+  // Open immediately without blocking on backend image decoding.
   assignFace.value = {
     id: face.id,
     file_id: props.fileId,
     person_id: face.person_id || null,
     person_name: face.person_name || null,
-    thumbnail,
+    person_face_count: face.person_face_count != null ? Number(face.person_face_count) : null,
+    thumbnail: instantThumbnail,
     kind: face.kind || 'face',
     manual: Boolean(face.bbox?.manual),
   };
+  if (!instantThumbnail) {
+    void getFaceThumbnail(faceId).then((thumbnail) => {
+      if (seq !== assignFaceThumbRequestSeq || !thumbnail) return;
+      if (assignFace.value && assignFace.value.id === faceId && !assignFace.value.thumbnail) {
+        assignFace.value = { ...assignFace.value, thumbnail };
+      }
+    });
+  }
 }
 
 function onAssignFaceCancel() {
+  assignFaceThumbRequestSeq++;
   assignFace.value = null;
   pendingManualBox.value = null;
 }
 
-function onFaceChanged(payload: { personId: number | null; message: string }) {
+function onFaceChanged(payload: { personId: number | null; message: string; undoId?: number | null }) {
+  assignFaceThumbRequestSeq++;
   assignFace.value = null;
   pendingManualBox.value = null;
-  toast.success(payload.message);
+  showFaceUndoToast(t, payload.message, payload.undoId);
   void loadFaces(props.fileId, config.settings.face.enabled);
 }
 
@@ -2539,6 +2597,7 @@ defineExpose({
   zoomNavigator,
   navigateImage,
   toggleZoomFit,
+  isFaceAtPoint,
   getCurrentImageSrc: () => imageSrc.value[activeImage.value] || '',
   clearPreloadCache: clearDecodedImages,
 });

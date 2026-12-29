@@ -2471,6 +2471,20 @@ export async function removePersonFromFiles(personId, fileIds) {
   return await invoke('remove_person_from_files', { personId, fileIds });
 }
 
+// undo the most recent face/person change (returns { undo_id, affected_person_ids, affected_file_ids, remaining_count } or null)
+export async function undoLastFaceAction(undoId = null) {
+  return await invoke('undo_last_face_action', { undoId });
+}
+
+// number of undoable face/person actions available for the active library
+export async function getFaceUndoCount() {
+  try {
+    return await invoke('get_face_undo_count');
+  } catch {
+    return 0;
+  }
+}
+
 // get a single person's face thumbnail (Base64)
 export async function getPersonThumbnail(personId) {
   try {

@@ -32,6 +32,7 @@ mod t_duplicate_merge;
 mod t_drag;
 mod t_embedded_jpeg;
 mod t_face;
+mod t_face_undo;
 mod t_pet;
 mod t_heif;
 mod t_http;
@@ -102,6 +103,7 @@ async fn main() {
         .manage(t_face::FaceState(std::sync::Arc::new(
             std::sync::Mutex::new(t_face::FaceEngine::new()),
         )))
+        .manage(t_face_undo::FaceUndoState::default())
         .manage(t_cmds::IndexCancellation(std::sync::Arc::new(
             std::sync::Mutex::new(std::collections::HashMap::new()),
         )))
@@ -481,6 +483,8 @@ async fn main() {
             t_cmds::get_face_suggestions,
             t_cmds::reject_face_suggestion,
             t_cmds::remove_person_from_files,
+            t_cmds::undo_last_face_action,
+            t_cmds::get_face_undo_count,
             t_cmds::import_apple_pets,
             t_af_area::get_af_areas,
             t_cmds::get_person_thumbnail,

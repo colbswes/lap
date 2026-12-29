@@ -27,6 +27,9 @@ pub fn install_app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let select_all_item = MenuItemBuilder::with_id("select_all", "Select All")
         .accelerator("CmdOrCtrl+A")
         .build(app)?;
+    let undo_item = MenuItemBuilder::with_id("undo", "Undo")
+        .accelerator("CmdOrCtrl+Z")
+        .build(app)?;
 
     let app_submenu = SubmenuBuilder::new(app, app.package_info().name.clone())
         .item(&about_item)
@@ -42,7 +45,7 @@ pub fn install_app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         .quit()
         .build()?;
     let edit_submenu = SubmenuBuilder::new(app, "Edit")
-        .undo()
+        .item(&undo_item)
         .redo()
         .separator()
         .cut()
@@ -83,6 +86,9 @@ pub fn install_app_menu<R: Runtime>(_app: &AppHandle<R>) -> tauri::Result<()> {
 #[cfg(target_os = "macos")]
 pub fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, event: MenuEvent) {
     match event.id().0.as_ref() {
+        "undo" => {
+            let _ = app.emit("menu-undo", ());
+        }
         "select_all" => {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.emit("menu-select-all", ());

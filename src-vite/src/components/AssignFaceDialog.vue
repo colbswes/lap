@@ -73,8 +73,8 @@
             'w-full px-3 py-2 flex items-center gap-2.5 text-left transition-colors cursor-pointer',
             selected === null ? 'bg-primary/15 text-base-content' : 'hover:bg-base-100/60 text-base-content/80',
           ]"
-          @click="selected = null"
-          @dblclick="selected = null; handleConfirm()"
+          @click="handleSelectCandidate(null)"
+          @dblclick="handleDoubleClickCandidate(null)"
         >
           <div class="w-8 h-8 rounded-full bg-base-200/70 border border-dashed border-base-content/20 shrink-0 flex items-center justify-center">
             <IconAdd class="w-4 h-4 text-base-content/40" />
@@ -96,8 +96,8 @@
               'w-full px-3 py-2 flex items-center gap-2.5 text-left transition-colors cursor-pointer',
               selected?.id === person.id ? 'bg-primary/15 text-base-content' : 'hover:bg-base-100/60 text-base-content/80',
             ]"
-            @click="selected = person"
-            @dblclick="selected = person; handleConfirm()"
+            @click="handleSelectCandidate(person)"
+            @dblclick="handleDoubleClickCandidate(person)"
           >
             <div class="w-8 h-8 rounded-full overflow-hidden bg-base-300/80 ring-1 ring-base-content/10 shrink-0 flex items-center justify-center">
               <img
@@ -122,7 +122,7 @@
 
       <label v-if="isAutoGroup" class="flex items-center gap-2 text-xs text-base-content/70 cursor-pointer select-none">
         <input v-model="applyToGroup" type="checkbox" class="checkbox checkbox-xs checkbox-primary" />
-        {{ $t(targetKind === 'pet' ? 'menu.person.assign_whole_group_pet' : 'menu.person.assign_whole_group', { name: currentName }) }}
+        {{ wholeGroupLabel }}
       </label>
 
       <p v-if="errorMessage" class="text-xs text-error">{{ errorMessage }}</p>
@@ -197,6 +197,8 @@ export interface AssignFaceTarget {
   file_ids?: number[];
   person_id?: number | null;
   person_name?: string | null;
+  /** Total faces currently in this face's person group (when known). */
+  person_face_count?: number | null;
   thumbnail?: string | null;
   /** "face" or "pet": pets are named as pets, faces as people (can be toggled). */
   kind?: string | null;
@@ -217,7 +219,7 @@ const props = defineProps<{ face: AssignFaceTarget }>();
 
 const emit = defineEmits<{
   (e: 'cancel'): void;
-  (e: 'changed', payload: { personId: number | null; message: string }): void;
+  (e: 'changed', payload: { personId: number | null; message: string; undoId?: number | null }): void;
 }>();
 
 const { t } = useI18n();
@@ -288,6 +290,35 @@ const isAutoGroup = computed(() => {
   return Boolean(props.face.person_id) && (!name || /^(Person|Pet) \d+$/.test(name));
 });
 const applyToGroup = ref(true);
+const wholeGroupLabel = computed(() => {
+  const count = Number(props.face.person_face_count || 0);
+  if (count > 1) {
+    return t(
+      targetKind.value === 'pet' ? 'menu.person.assign_whole_group_pet_count' : 'menu.person.assign_whole_group_count',
+      { count: count.toLocaleString(), name: currentName.value },
+    );
+  }
+  return t(
+    targetKind.value === 'pet' ? 'menu.person.assign_whole_group_pet' : 'menu.person.assign_whole_group',
+    { name: currentName.value },
+  );
+});
+
+// Ignore stray rapid clicks that land right as the modal opens (e.g. a double-click on the face box).
+const CLICK_GUARD_MS = 200;
+const DBLCLICK_GUARD_MS = 400;
+const openedAt = Date.now();
+
+function handleSelectCandidate(person: PersonSummary | null) {
+  if (Date.now() - openedAt < CLICK_GUARD_MS) return;
+  selected.value = person;
+}
+
+function handleDoubleClickCandidate(person: PersonSummary | null) {
+  if (Date.now() - openedAt < DBLCLICK_GUARD_MS) return;
+  selected.value = person;
+  void handleConfirm();
+}
 
 function displayName(person: PersonSummary) {
   return person.name?.trim() || t(targetKind.value === 'pet' ? 'menu.person.unnamed_pet' : 'menu.person.unnamed');
@@ -368,11 +399,12 @@ async function handleConfirm() {
       });
       const personId = Number(result?.person_id);
       const added = Number(result?.added || 0);
+      const undoId = result?.undo_id != null ? Number(result.undo_id) : null;
       void tauriEmit(PERSONS_CHANGED_EVENT, { personId, fileIds: batchFileIds.value });
       message = added > 0
         ? t('menu.person.assign_batch_success', { count: added.toLocaleString(), name })
         : t('menu.person.assign_batch_already_tagged', { name });
-      emit('changed', { personId, message });
+      emit('changed', { personId, message, undoId });
       return;
     } else if (isNewManual.value) {
       const targetFileId = batchFileIds.value[0] ?? Number(props.face.file_id);
@@ -390,10 +422,11 @@ async function handleConfirm() {
     }
     const personId = Number(result?.person_id);
     const added = Number(result?.added || 0);
+    const undoId = result?.undo_id != null ? Number(result.undo_id) : null;
     void tauriEmit(PERSONS_CHANGED_EVENT, { personId, fileId: props.face.file_id ?? null });
     message = t('menu.person.assign_success', { name })
       + (added > 0 ? ` · ${t('menu.person.assign_added', { count: added })}` : '');
-    emit('changed', { personId, message });
+    emit('changed', { personId, message, undoId });
   } catch (error) {
     errorMessage.value = String(error);
   } finally {

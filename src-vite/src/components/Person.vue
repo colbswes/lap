@@ -116,11 +116,16 @@
     <div
       v-if="allPersons.length > 0"
       ref="personListRef"
-      class="grow overflow-x-hidden overflow-y-auto"
+      class="grow overflow-x-hidden overflow-y-auto [scrollbar-gutter:stable]"
       @scroll="handlePersonListScroll"
     >
-      <ul>
-        <li v-for="person in sortedPersons" :key="person.id" :id="'person-' + person.id">
+      <ul class="pr-3">
+        <li
+          v-for="person in sortedPersons"
+          :key="person.id"
+          :id="'person-' + person.id"
+          @contextmenu.prevent.stop="(e: MouseEvent) => handlePersonContextMenu(person, e)"
+        >
           <div
             :data-person-drop-id="person.id"
             :class="[
@@ -134,7 +139,6 @@
             @pointerdown="startPersonDrag($event, person)"
             @dragstart.prevent
             @click="(e: MouseEvent) => handlePersonClick(person, e)"
-            @contextmenu.prevent.stop="(e: MouseEvent) => handlePersonContextMenu(person, e)"
           >
             <!-- Face thumbnail -->
             <div class="w-8 h-8 rounded-full overflow-hidden bg-base-300/70 ring-1 ring-base-content/5 shrink-0 flex items-center justify-center">
@@ -167,7 +171,7 @@
               >
                 {{ $t('menu.person.drop_to_merge') }}
               </span>
-              <div v-else class="ml-auto flex flex-row items-center text-base-content/30">
+              <div v-else class="ml-auto flex flex-row items-center gap-0.5 text-base-content/30">
                 <span v-if="person.count" class="sidebar-item-count shrink-0">
                   {{ person.count.toLocaleString() }}
                 </span>
@@ -177,22 +181,29 @@
                   :aria-label="isPersonHidden(person.id) ? $t(isPet ? 'menu.person.show_pet' : 'menu.person.show') : $t(isPet ? 'menu.person.hide_pet' : 'menu.person.hide')"
                   :aria-pressed="isPersonHidden(person.id)"
                   :class="[
-                    'p-1 rounded-box text-base-content/45 hover:text-base-content hover:bg-base-100/40 cursor-pointer shrink-0 transition-colors',
+                    'p-1.5 rounded-box text-base-content/45 hover:text-base-content hover:bg-base-100/40 cursor-pointer shrink-0 transition-colors',
                     isPersonHidden(person.id) ? 'flex' : 'hidden group-hover:flex',
                   ]"
+                  @pointerdown.stop
                   @click.stop="togglePersonHidden(person)"
                 >
                   <component :is="isPersonHidden(person.id) ? IconHide : IconUnhide" class="w-4 h-4" />
                 </button>
-                <div :class="[
-                    isPersonHighlighted(person) ? '' : 'hidden group-hover:flex'
+                <div
+                  data-person-more-button
+                  :class="[
+                    'shrink-0',
+                    isPersonHighlighted(person) ? 'flex' : 'hidden group-hover:flex'
                   ]"
+                  @pointerdown.stop
+                  @click.stop
+                  @dblclick.stop
                 >
                   <ContextMenu
-                    :ref="(el: any) => { if (el) personContextMenus[person.id] = el }"
                     :iconMenu="IconMore"
-                    :menuItems="getMoreMenuItems(person)"
+                    :menuItems="() => getMoreMenuItems(person)"
                     :smallIcon="true"
+                    buttonClasses="h-8 w-8 min-h-0"
                   />
                 </div>
               </div>
@@ -224,6 +235,15 @@
     </div>
 
   </div>
+
+  <!-- Dedicated right-click context menu for person rows -->
+  <ContextMenu
+    ref="rowContextMenuRef"
+    class="fixed h-0 w-0 overflow-hidden pointer-events-none"
+    :menuItems="() => (rowContextMenuPerson ? getMoreMenuItems(rowContextMenuPerson) : [])"
+  >
+    <template #trigger><span /></template>
+  </ContextMenu>
 
   <!-- Delete person confirmation -->
   <MessageBox
@@ -331,6 +351,7 @@ import { isHiddenId, normalizeHiddenIds } from '@/common/hiddenAlbums';
 import { isMac } from '@/common/utils';
 import { emit as tauriEmit, listen } from '@tauri-apps/api/event';
 import { useToast } from '@/common/toast';
+import { showFaceUndoToast } from '@/common/faceUndo';
 import { useUIStore } from '@/stores/uiStore';
 import { useLibraryChangeRefresh } from '@/composables/useLibraryChangeRefresh';
 import { SIDEBAR, PERSON_PAGE_SIZE } from '@/common/constants';
@@ -404,7 +425,8 @@ const clusterProgress = ref({
   total: 0
 });
 const incompleteCount = ref(0);
-const personContextMenus = ref<Record<number, any>>({});
+const rowContextMenuRef = ref<InstanceType<typeof ContextMenu> | null>(null);
+const rowContextMenuPerson = ref<any>(null);
 const isLoadingPersons = ref(true);
 const isLoadingMorePersons = ref(false);
 const hasMorePersons = ref(false);
@@ -423,13 +445,17 @@ let personSearchTimer: ReturnType<typeof setTimeout> | null = null;
 let isPersonMounted = true;
 
 function handlePersonContextMenu(person: any, event: MouseEvent) {
+  if (isRenamingPerson.value) {
+    cancelRenamePerson();
+  }
   // Right-clicking inside a multi-selection acts on the whole selection.
   if (!(multiSelectedIds.value.length > 1 && multiSelectedIds.value.includes(person.id))) {
     clearMultiSelection();
     selectionAnchorId = person.id;
     selectPerson(person);
   }
-  personContextMenus.value[person.id]?.open?.(event.clientX, event.clientY);
+  rowContextMenuPerson.value = person;
+  rowContextMenuRef.value?.open?.(event.clientX, event.clientY);
 }
 const betaBadgeRef = ref<HTMLElement | null>(null);
 const betaTooltipRef = ref<HTMLElement | null>(null);
@@ -866,6 +892,8 @@ function handlePersonListScroll(event: Event) {
 
 function handlePersonClick(person: any, event?: MouseEvent) {
   if (suppressDragClick || isRenamingPerson.value) return;
+  // On macOS, Control+Click opens the context menu rather than toggling selection.
+  if (isMac && event?.ctrlKey && !event?.metaKey) return;
   const current = multiSelectedIds.value.length > 0
     ? multiSelectedIds.value
     : selectedPerson.value ? [selectedPerson.value.id] : [];
@@ -873,7 +901,7 @@ function handlePersonClick(person: any, event?: MouseEvent) {
     sortedPersons.value.map(p => p.id),
     { ids: current, anchorId: selectionAnchorId ?? selectedPerson.value?.id ?? null },
     person.id,
-    { shiftKey: event?.shiftKey, metaKey: event?.metaKey, ctrlKey: event?.ctrlKey },
+    { shiftKey: event?.shiftKey, metaKey: event?.metaKey, ctrlKey: isMac ? false : event?.ctrlKey },
   );
   selectionAnchorId = next.anchorId;
   multiSelectedIds.value = next.ids.length > 1 ? next.ids : [];
@@ -910,6 +938,7 @@ async function applyRenamePerson(person: any, newName: string) {
       bumpPersonContentRefresh();
     }
     await loadPersons();
+    showFaceUndoToast(t, t('menu.person.rename_success', { name: newName }));
   }
 }
 
@@ -989,11 +1018,13 @@ async function executeMergePersons(
     await loadPersons(true);
 
     const targetDisplayName = getPersonDisplayName(result.target);
-    toast.success(
+    showFaceUndoToast(
+      t,
       t('menu.person.merge_success', {
         source: sourceDisplayName,
         target: targetDisplayName,
       }),
+      result.undo_id ?? null,
     );
     return true;
   } catch (error: any) {
@@ -1064,6 +1095,7 @@ function cancelRenameMerge() {
 function startPersonDrag(event: PointerEvent, person: any) {
   if (
     event.button !== 0 ||
+    (isMac && event.ctrlKey) ||
     !event.isPrimary ||
     isRenamingPerson.value ||
     isIndexing.value ||
@@ -1164,6 +1196,9 @@ async function clickDeletePerson() {
   deleteTargetIds.value = [];
   if (targetIds.length === 0) return;
 
+  const deletedDisplayName = targetIds.length === 1
+    ? getPersonDisplayName(allPersons.value.find(p => p.id === targetIds[0]))
+    : '';
   const deletedIds = new Set<number>();
   for (const id of targetIds) {
     if (await deletePerson(id)) deletedIds.add(id);
@@ -1172,6 +1207,12 @@ async function clickDeletePerson() {
     toast.error(t('menu.person.delete_selected_failed', { count: (targetIds.length - deletedIds.size).toLocaleString() }));
   }
   if (deletedIds.size > 0) {
+    showFaceUndoToast(
+      t,
+      deletedIds.size === 1
+        ? t('menu.person.deleted_person', { name: deletedDisplayName })
+        : t('menu.person.deleted_people', { count: deletedIds.size.toLocaleString() }),
+    );
     const deletedArray = Array.from(deletedIds);
     const deletedHidden = deletedArray.some((id) => isPersonHidden(id));
     clearMultiSelection();

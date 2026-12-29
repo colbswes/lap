@@ -11,6 +11,7 @@
  
 <script setup>
 import { ref, watch, onMounted, onUnmounted, nextTick } from 'vue';
+import { useI18n } from 'vue-i18n';
 import { emit, listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
@@ -23,8 +24,10 @@ import { useAppTheme } from '@/composables/useAppearance';
 import { matchesShortcut } from '@/common/shortcuts';
 import CoreModelDownloads from '@/components/CoreModelDownloads.vue';
 import ToastContainer from '@/components/ToastContainer.vue';
-import { selectAllInFocusedTextField } from '@/common/textSelectAll';
+import { isTextEditable, selectAllInFocusedTextField } from '@/common/textSelectAll';
+import { performFaceUndo } from '@/common/faceUndo';
 
+const { t } = useI18n();
 const libConfig = useLibraryStore();
 const isReady = ref(false);
 const config = useConfigStore();
@@ -34,6 +37,7 @@ const isMainWindow = getCurrentWebviewWindow().label === 'main';
 let unlistenMainCloseRequested = null;
 let isHandlingMainClose = false;
 let unlistenMenuSelectAll = null;
+let unlistenMenuUndo = null;
 
 // Auto-save library state when any config changes
 watch(() => libConfig.$state, () => {
@@ -69,6 +73,16 @@ onMounted(async () => {
   unlistenMenuSelectAll = await listen('menu-select-all', () => {
     if (document.hasFocus()) selectAllInFocusedTextField();
   });
+  unlistenMenuUndo = await listen('menu-undo', () => {
+    if (!document.hasFocus()) return;
+    if (isTextEditable(document.activeElement)) {
+      document.execCommand('undo');
+      return;
+    }
+    if (uiStore.isInputActive('EditImage') || uiStore.isInputActive('AssignFaceDialog')) return;
+    void performFaceUndo(t, { silentWhenEmpty: true });
+  });
+  window.addEventListener('keydown', handleUndoShortcut);
   if (win.label === 'main') {
     window.addEventListener('keydown', handleKeyDown, { capture: true });
     applyMainWindowScale(Number(config.settings.scale || 1));
@@ -148,6 +162,7 @@ onMounted(async () => {
 
 onUnmounted(async () => {
   const win = getCurrentWebviewWindow();
+  window.removeEventListener('keydown', handleUndoShortcut);
   if (win.label === 'main') {
     window.removeEventListener('keydown', handleKeyDown, { capture: true });
     document.documentElement.style.fontSize = '';
@@ -159,7 +174,20 @@ onUnmounted(async () => {
   unlistenMainCloseRequested = null;
   unlistenMenuSelectAll?.();
   unlistenMenuSelectAll = null;
+  unlistenMenuUndo?.();
+  unlistenMenuUndo = null;
 });
+
+const handleUndoShortcut = (event) => {
+  if (event.defaultPrevented || event.altKey || event.shiftKey) return;
+  const modPressed = isMac ? (event.metaKey && !event.ctrlKey) : (event.ctrlKey && !event.metaKey);
+  if (!modPressed) return;
+  if (event.key?.toLowerCase() !== 'z' && event.code !== 'KeyZ') return;
+  if (isTextEditable(document.activeElement)) return;
+  if (uiStore.isInputActive('EditImage') || uiStore.isInputActive('AssignFaceDialog')) return;
+  event.preventDefault();
+  void performFaceUndo(t, { silentWhenEmpty: true });
+};
 
 const handleKeyDown = (event) => {
   if (handleMainWindowScaleShortcut(event)) {

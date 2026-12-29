@@ -9,8 +9,18 @@
         v-for="item in centerItems"
         :key="item.id"
         :class="toastClass(item.type)"
+        @mouseenter="toast.pauseToast(item.id)"
+        @mouseleave="toast.resumeToast(item.id)"
       >
-        <span class="line-clamp-2">{{ item.message }}</span>
+        <span class="line-clamp-2 flex-1">{{ item.message }}</span>
+        <button
+          v-if="item.action"
+          type="button"
+          class="btn btn-xs btn-ghost shrink-0 font-semibold text-primary hover:bg-primary/15 px-2"
+          @click.stop="runToastAction(item)"
+        >
+          {{ item.action.label }}
+        </button>
       </div>
     </TransitionGroup>
 
@@ -23,8 +33,18 @@
         v-for="item in bottomRightItems"
         :key="item.id"
         :class="toastClass(item.type)"
+        @mouseenter="toast.pauseToast(item.id)"
+        @mouseleave="toast.resumeToast(item.id)"
       >
-        <span class="line-clamp-2">{{ item.message }}</span>
+        <span class="line-clamp-2 flex-1">{{ item.message }}</span>
+        <button
+          v-if="item.action"
+          type="button"
+          class="btn btn-xs btn-ghost shrink-0 font-semibold text-primary hover:bg-primary/15 px-2"
+          @click.stop="runToastAction(item)"
+        >
+          {{ item.action.label }}
+        </button>
       </div>
     </TransitionGroup>
   </Teleport>
@@ -33,7 +53,7 @@
 <script setup lang="ts">
 import { computed, Teleport } from 'vue';
 import { config } from '@/common/config';
-import { useToast, type ToastType } from '@/common/toast';
+import { useToast, type ToastItem, type ToastType } from '@/common/toast';
 
 const toast = useToast();
 
@@ -52,7 +72,7 @@ const bottomRightContainerClass = computed(() => [
 
 function toastClass(type: ToastType) {
   const base =
-    'pointer-events-auto min-w-[12rem] max-w-full rounded-box px-4 py-2 text-sm shadow-lg backdrop-blur-md bg-base-100/70';
+    'pointer-events-auto min-w-[12rem] max-w-full rounded-box px-4 py-2 text-sm shadow-lg backdrop-blur-md bg-base-100/80 border flex items-center gap-3';
 
   switch (type) {
     case 'success':
@@ -63,6 +83,14 @@ function toastClass(type: ToastType) {
       return `${base} border-error/20 text-error`;
     default:
       return `${base} border-base-content/8 text-base-content/70`;
+  }
+}
+
+function runToastAction(item: ToastItem) {
+  const action = item.action;
+  toast.removeToast(item.id);
+  if (action) {
+    void action.onClick();
   }
 }
 </script>

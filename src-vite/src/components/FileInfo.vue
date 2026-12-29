@@ -634,6 +634,7 @@ import { h, ref, nextTick, computed, watch, onBeforeUnmount, onMounted } from 'v
 import { listen, emit as tauriEmit } from '@tauri-apps/api/event';
 import { useI18n } from 'vue-i18n';
 import { useToast } from '@/common/toast';
+import { showFaceUndoToast } from '@/common/faceUndo';
 import { useUIStore } from '@/stores/uiStore';
 import { config, libConfig } from '@/common/config';
 import { SIDEBAR } from '@/common/constants';
@@ -1730,6 +1731,7 @@ interface FileFace {
   file_id: number;
   person_id: number | null;
   person_name: string | null;
+  person_face_count: number | null;
   confirmed: boolean;
   thumbnail: string;
   kind: string;
@@ -1767,6 +1769,7 @@ async function loadFilePersons(fileId: number) {
         file_id: fileId,
         person_id: personId,
         person_name: face.person_name || null,
+        person_face_count: face.person_face_count != null ? Number(face.person_face_count) : null,
         confirmed: Boolean(face.confirmed),
         kind: face.kind || 'face',
         manual: Boolean(parsedBbox?.manual || !hasBox),
@@ -1787,6 +1790,7 @@ function openAssignFace(face: FileFace) {
     file_id: face.file_id,
     person_id: face.person_id,
     person_name: face.person_name,
+    person_face_count: face.person_face_count,
     thumbnail: face.thumbnail,
     kind: face.kind,
     manual: face.manual,
@@ -1846,9 +1850,9 @@ async function handleScanFileFaces() {
   }
 }
 
-function onFaceChanged(payload: { personId: number | null; message: string }) {
+function onFaceChanged(payload: { personId: number | null; message: string; undoId?: number | null }) {
   assignFace.value = null;
-  toast.success(payload.message);
+  showFaceUndoToast(t, payload.message, payload.undoId);
   void loadFilePersons(Number(props.fileInfo?.id || 0));
 }
 

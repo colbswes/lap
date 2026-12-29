@@ -5358,9 +5358,11 @@ pub fn index_faces(
     cancel_state: State<t_face::FaceIndexCancellation>,
     status_state: State<t_face::FaceIndexingStatus>,
     progress_state: State<t_face::FaceIndexProgressState>,
+    undo_state: State<crate::t_face_undo::FaceUndoState>,
     cluster_epsilon: Option<f32>,
     rescan: Option<bool>,
 ) -> Result<(), String> {
+    undo_state.clear();
     t_face::run_face_indexing(
         app_handle,
         (*state).clone(),
@@ -5417,7 +5419,8 @@ pub fn cancel_face_index(state: State<t_face::FaceIndexCancellation>) -> Result<
 
 /// reset all faces (delete all faces and persons)
 #[tauri::command]
-pub fn reset_faces() -> Result<(), String> {
+pub fn reset_faces(undo_state: State<crate::t_face_undo::FaceUndoState>) -> Result<(), String> {
+    undo_state.clear();
     t_sqlite::Face::reset_all().map_err(|e| format!("Error while resetting faces: {}", e))
 }
 
@@ -5451,25 +5454,68 @@ pub fn get_persons_page(request: PersonPageRequest) -> Result<PersonPage, String
 
 /// rename a person
 #[tauri::command]
-pub fn rename_person(person_id: i64, name: String) -> Result<usize, String> {
-    Person::rename(person_id, &name).map_err(|e| format!("Error while renaming person: {}", e))
+pub fn rename_person(
+    undo_state: State<'_, crate::t_face_undo::FaceUndoState>,
+    person_id: i64,
+    name: String,
+) -> Result<usize, String> {
+    let conn = t_sqlite::open_conn()?;
+    let mut capture = crate::t_face_undo::FaceUndoCapture::new();
+    capture.snapshot_person(&conn, person_id)?;
+    capture.snapshot_person_faces(&conn, person_id)?;
+    let res = Person::rename_with_conn(&conn, person_id, &name)
+        .map_err(|e| format!("Error while renaming person: {}", e))?;
+    if res > 0 && !capture.is_empty() {
+        undo_state.push(capture.finish(t_sqlite::current_db_path()));
+    }
+    Ok(res)
 }
 
 /// delete a person
 #[tauri::command]
-pub fn delete_person(person_id: i64) -> Result<usize, String> {
-    Person::delete(person_id).map_err(|e| format!("Error while deleting person: {}", e))
+pub fn delete_person(
+    undo_state: State<'_, crate::t_face_undo::FaceUndoState>,
+    person_id: i64,
+) -> Result<usize, String> {
+    let conn = t_sqlite::open_conn()?;
+    let mut capture = crate::t_face_undo::FaceUndoCapture::new();
+    capture.snapshot_person(&conn, person_id)?;
+    capture.snapshot_person_faces(&conn, person_id)?;
+    capture.snapshot_rejections_for_person(&conn, person_id)?;
+    let res = Person::delete_with_conn(&conn, person_id)
+        .map_err(|e| format!("Error while deleting person: {}", e))?;
+    if res > 0 && !capture.is_empty() {
+        undo_state.push(capture.finish(t_sqlite::current_db_path()));
+    }
+    Ok(res)
 }
 
 /// merge one or more source persons into a target person
 #[tauri::command]
 pub fn merge_persons(
+    undo_state: State<'_, crate::t_face_undo::FaceUndoState>,
     source_ids: Vec<i64>,
     target_id: i64,
     new_name: Option<String>,
 ) -> Result<t_sqlite::MergePersonsResult, String> {
-    Person::merge(&source_ids, target_id, new_name.as_deref())
-        .map_err(|e| format!("Error while merging persons: {}", e))
+    let mut conn = t_sqlite::open_conn()?;
+    let mut capture = crate::t_face_undo::FaceUndoCapture::new();
+    capture.snapshot_person(&conn, target_id)?;
+    capture.snapshot_person_faces(&conn, target_id)?;
+    capture.snapshot_rejections_for_person(&conn, target_id)?;
+    for &sid in &source_ids {
+        if sid != target_id {
+            capture.snapshot_person(&conn, sid)?;
+            capture.snapshot_person_faces(&conn, sid)?;
+            capture.snapshot_rejections_for_person(&conn, sid)?;
+        }
+    }
+    let mut result = Person::merge_with_conn(&mut conn, &source_ids, target_id, new_name.as_deref())
+        .map_err(|e| format!("Error while merging persons: {}", e))?;
+    capture.capture_new_rejections_for_person(&conn, target_id)?;
+    let undo_id = undo_state.push(capture.finish(t_sqlite::current_db_path()));
+    result.undo_id = Some(undo_id);
+    Ok(result)
 }
 
 /// find an existing person by name (case-insensitive, trimmed), optionally excluding one person id
@@ -5501,8 +5547,12 @@ pub fn get_person_thumbnail(person_id: i64) -> Result<Option<String>, String> {
 /// Get a single face's crop (Base64 encoded).
 #[tauri::command]
 pub async fn get_face_thumbnail(face_id: i64) -> Result<Option<String>, String> {
-    t_sqlite::Person::get_face_thumbnail(face_id)
-        .map_err(|e| format!("Error while getting face thumbnail: {}", e))
+    tauri::async_runtime::spawn_blocking(move || {
+        t_sqlite::Person::get_face_thumbnail(face_id)
+            .map_err(|e| format!("Error while getting face thumbnail: {}", e))
+    })
+    .await
+    .map_err(|e| format!("Face thumbnail task failed: {}", e))?
 }
 
 /// Refresh stored thumbnails of persons whose faces changed (skips deleted persons).
@@ -5512,6 +5562,28 @@ fn refresh_person_thumbnails(person_ids: &[Option<i64>]) {
     }
 }
 
+/// Undo the most recent face/person change (assign, merge, rename, remove, delete, or manual tag).
+#[tauri::command]
+pub async fn undo_last_face_action(
+    undo_state: State<'_, crate::t_face_undo::FaceUndoState>,
+    undo_id: Option<u64>,
+) -> Result<Option<crate::t_face_undo::UndoFaceActionResult>, String> {
+    let undo_state = (*undo_state).clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut conn = t_sqlite::open_conn()?;
+        let db_path = t_sqlite::current_db_path();
+        undo_state.undo_with_conn(&mut conn, &db_path, undo_id)
+    })
+    .await
+    .map_err(|e| format!("Undo face action task failed: {}", e))?
+}
+
+/// Number of undoable face/person actions currently available for the active library.
+#[tauri::command]
+pub fn get_face_undo_count(undo_state: State<'_, crate::t_face_undo::FaceUndoState>) -> usize {
+    undo_state.count(&t_sqlite::current_db_path())
+}
+
 /// Confirm a face as a person or pet: an existing `person_id`, or the person/pet
 /// called `name` (created if missing). Allows reclassifying a misdetected face
 /// between person and pet, re-embedding with the pet model when switching to pet.
@@ -5519,6 +5591,7 @@ fn refresh_person_thumbnails(person_ids: &[Option<i64>]) {
 pub async fn assign_face_to_person(
     app_handle: tauri::AppHandle,
     face_state: State<'_, t_face::FaceState>,
+    undo_state: State<'_, crate::t_face_undo::FaceUndoState>,
     face_id: i64,
     person_id: Option<i64>,
     name: Option<String>,
@@ -5543,15 +5616,25 @@ pub async fn assign_face_to_person(
     };
 
     let mut conn = t_sqlite::open_conn()?;
-    let (group_id, group_name): (Option<i64>, Option<String>) = conn
+    let (file_id, group_id, group_name): (i64, Option<i64>, Option<String>) = conn
         .query_row(
-            "SELECT f.person_id, p.name FROM faces f LEFT JOIN persons p ON p.id = f.person_id WHERE f.id = ?1",
+            "SELECT f.file_id, f.person_id, p.name FROM faces f LEFT JOIN persons p ON p.id = f.person_id WHERE f.id = ?1",
             rusqlite::params![face_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(|e| e.to_string())?;
 
     let switching_kind = target_kind != current_kind;
+    let mut capture = crate::t_face_undo::FaceUndoCapture::new();
+    capture.snapshot_face_patch(&conn, face_id, switching_kind)?;
+    capture.snapshot_rejections_for_face(&conn, face_id)?;
+    if let Some(gid) = group_id {
+        capture.snapshot_person(&conn, gid)?;
+    }
+    if let Some(tid) = existing_target {
+        capture.snapshot_person(&conn, tid)?;
+    }
+
     if switching_kind {
         let new_embedding = if target_kind == t_sqlite::PersonKind::Pet {
             if let Some((file_id, file_path, width, height, (bx, by, bw, bh), rotate)) =
@@ -5594,30 +5677,51 @@ pub async fn assign_face_to_person(
 
     let (target_id, seeds) = match (auto_group, existing_target) {
         (Some(group), Some(target)) if group != target => {
+            capture.snapshot_person_faces(&conn, group)?;
+            capture.snapshot_person_faces(&conn, target)?;
+            capture.snapshot_rejections_for_person(&conn, group)?;
+            capture.snapshot_rejections_for_person(&conn, target)?;
             let seeds = t_sqlite::Face::ids_of_person(&conn, group)?;
             Person::merge_with_conn(&mut conn, &[group], target, None)
                 .map_err(|e| format!("Error while merging into person: {}", e))?;
+            capture.capture_new_rejections_for_person(&conn, target)?;
             (target, seeds)
         }
         (Some(group), None) => {
+            capture.snapshot_person_faces(&conn, group)?;
             Person::rename_with_conn(&conn, group, name.unwrap_or_default())?;
             (group, t_sqlite::Face::ids_of_person(&conn, group)?)
         }
         _ => {
             let target = match existing_target {
-                Some(id) => id,
-                None => Person::create_of_kind(name, target_kind)?,
+                Some(id) => {
+                    capture.snapshot_file_faces_for_person(&conn, file_id, id, false)?;
+                    id
+                }
+                None => {
+                    let created = Person::create_of_kind(name, target_kind)?;
+                    capture.record_created_person(created);
+                    created
+                }
             };
-            t_sqlite::Face::assign_confirmed_with_conn(&mut conn, face_id, target)
+            let old_rejected = t_sqlite::Face::assign_confirmed_with_conn(&mut conn, face_id, target)
                 .map_err(|e| format!("Error while assigning face: {}", e))?;
+            if let Some(old) = old_rejected {
+                capture.record_added_rejection(face_id, old);
+            }
             (target, vec![face_id])
         }
     };
 
     // Teach right away: similar unconfirmed faces join the person now.
-    let added = t_sqlite::Face::expand_from_seeds(&conn, target_id, &seeds)?;
+    let added = t_sqlite::Face::expand_from_seeds_with_undo(&conn, target_id, &seeds, Some(&mut capture))?;
     refresh_person_thumbnails(&[Some(target_id), group_id]);
-    Ok(AssignFaceResult { person_id: target_id, added })
+    let undo_id = undo_state.push(capture.finish(t_sqlite::current_db_path()));
+    Ok(AssignFaceResult {
+        person_id: target_id,
+        added,
+        undo_id: Some(undo_id),
+    })
 }
 
 /// Result of naming a face: the person it now belongs to and how many other faces joined.
@@ -5625,6 +5729,8 @@ pub async fn assign_face_to_person(
 pub struct AssignFaceResult {
     pub person_id: i64,
     pub added: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo_id: Option<u64>,
 }
 
 /// Auto-generated names ("Person 54", "Pet 3") are placeholders, not user names.
@@ -5642,7 +5748,9 @@ fn is_auto_person_name(name: &str) -> bool {
 pub async fn import_apple_pets(
     app_handle: tauri::AppHandle,
     state: State<'_, t_face::FaceState>,
+    undo_state: State<'_, crate::t_face_undo::FaceUndoState>,
 ) -> Result<crate::t_apple_photos::AppleIdentityImport, String> {
+    undo_state.clear();
     let face_state = (*state).clone();
     crate::t_core_models::ensure_faces(&app_handle).await?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -5674,23 +5782,62 @@ pub async fn reject_face_suggestion(face_id: i64, person_id: i64) -> Result<(), 
 
 /// Mark a face as not being its current person. Returns that person's id.
 #[tauri::command]
-pub async fn remove_face_from_person(face_id: i64) -> Result<Option<i64>, String> {
+pub async fn remove_face_from_person(
+    undo_state: State<'_, crate::t_face_undo::FaceUndoState>,
+    face_id: i64,
+) -> Result<Option<i64>, String> {
     let mut conn = t_sqlite::open_conn()?;
+    let mut capture = crate::t_face_undo::FaceUndoCapture::new();
+    let face_info: Option<(i64, Option<i64>)> = conn
+        .query_row(
+            "SELECT file_id, person_id FROM faces WHERE id = ?1",
+            rusqlite::params![face_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok();
+    if let Some((file_id, Some(pid))) = face_info {
+        capture.snapshot_face_full(&conn, face_id)?;
+        capture.snapshot_person(&conn, pid)?;
+        capture.snapshot_rejections_for_face(&conn, face_id)?;
+        capture.snapshot_file_has_faces(&conn, file_id)?;
+    }
     let old_person = t_sqlite::Face::reject_from_person_with_conn(&mut conn, face_id)
         .map_err(|e| format!("Error while removing face: {}", e))?;
+    if let Some(pid) = old_person {
+        capture.record_added_rejection(face_id, pid);
+        undo_state.push(capture.finish(t_sqlite::current_db_path()));
+    }
     refresh_person_thumbnails(&[old_person]);
     Ok(old_person)
 }
 
 /// Mark `person_id` as not appearing in the given files. Returns the number of faces removed.
 #[tauri::command]
-pub async fn remove_person_from_files(person_id: i64, file_ids: Vec<i64>) -> Result<usize, String> {
+pub async fn remove_person_from_files(
+    undo_state: State<'_, crate::t_face_undo::FaceUndoState>,
+    person_id: i64,
+    file_ids: Vec<i64>,
+) -> Result<usize, String> {
     let mut conn = t_sqlite::open_conn()?;
     let face_ids = t_sqlite::Face::ids_for_person_in_files(&conn, person_id, &file_ids)?;
+    if face_ids.is_empty() {
+        return Ok(0);
+    }
+    let mut capture = crate::t_face_undo::FaceUndoCapture::new();
+    capture.snapshot_person(&conn, person_id)?;
+    for &fid in &file_ids {
+        capture.snapshot_file_has_faces(&conn, fid)?;
+    }
+    for &face_id in &face_ids {
+        capture.snapshot_face_full(&conn, face_id)?;
+        capture.snapshot_rejections_for_face(&conn, face_id)?;
+    }
     for &face_id in &face_ids {
         t_sqlite::Face::reject_from_person_with_conn(&mut conn, face_id)
             .map_err(|e| format!("Error while removing person from files: {}", e))?;
+        capture.record_added_rejection(face_id, person_id);
     }
+    undo_state.push(capture.finish(t_sqlite::current_db_path()));
     refresh_person_thumbnails(&[Some(person_id)]);
     Ok(face_ids.len())
 }
@@ -5719,6 +5866,7 @@ pub struct ScanFileFacesResult {
 pub async fn add_manual_face(
     app_handle: tauri::AppHandle,
     face_state: State<'_, t_face::FaceState>,
+    undo_state: State<'_, crate::t_face_undo::FaceUndoState>,
     file_id: i64,
     bbox: Option<ManualFaceBox>,
     person_id: Option<i64>,
@@ -5726,6 +5874,7 @@ pub async fn add_manual_face(
     kind: Option<String>,
 ) -> Result<AssignFaceResult, String> {
     let face_state = (*face_state).clone();
+    let undo_state = (*undo_state).clone();
     if bbox.is_some() {
         let _ = crate::t_core_models::ensure_faces(&app_handle).await;
     }
@@ -5797,9 +5946,20 @@ pub async fn add_manual_face(
             ("{}".to_string(), None)
         };
 
+        let mut capture = crate::t_face_undo::FaceUndoCapture::new();
+        capture.snapshot_file_has_faces(&conn, file_id)?;
+
         let target_id = match existing_target {
-            Some(id) => id,
-            None => Person::create_of_kind(trimmed_name, target_kind)?,
+            Some(id) => {
+                capture.snapshot_person(&conn, id)?;
+                capture.snapshot_file_faces_for_person(&conn, file_id, id, true)?;
+                id
+            }
+            None => {
+                let created = Person::create_of_kind(trimmed_name, target_kind)?;
+                capture.record_created_person(created);
+                created
+            }
         };
 
         let face_id = t_sqlite::Face::add_manual_with_conn(
@@ -5810,16 +5970,19 @@ pub async fn add_manual_face(
             target_kind.face_kind(),
             target_id,
         )?;
+        capture.record_created_face(face_id);
 
         let added = if embedding.is_some() {
-            t_sqlite::Face::expand_from_seeds(&conn, target_id, &[face_id])?
+            t_sqlite::Face::expand_from_seeds_with_undo(&conn, target_id, &[face_id], Some(&mut capture))?
         } else {
             0
         };
         refresh_person_thumbnails(&[Some(target_id)]);
+        let undo_id = undo_state.push(capture.finish(t_sqlite::current_db_path()));
         Ok(AssignFaceResult {
             person_id: target_id,
             added,
+            undo_id: Some(undo_id),
         })
     })
     .await
@@ -5831,11 +5994,13 @@ pub async fn add_manual_face(
 /// their bounding box or embedding.
 #[tauri::command]
 pub async fn add_manual_faces_batch(
+    undo_state: State<'_, crate::t_face_undo::FaceUndoState>,
     file_ids: Vec<i64>,
     person_id: Option<i64>,
     name: Option<String>,
     kind: Option<String>,
 ) -> Result<AssignFaceResult, String> {
+    let undo_state = (*undo_state).clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut conn = t_sqlite::open_conn()?;
         let mut seen = std::collections::HashSet::new();
@@ -5867,21 +6032,41 @@ pub async fn add_manual_faces_batch(
             (None, None) => return Err("A person id or name is required".to_string()),
         };
 
+        let mut capture = crate::t_face_undo::FaceUndoCapture::new();
+        for &fid in &valid_ids {
+            capture.snapshot_file_has_faces(&conn, fid)?;
+        }
+
         let target_id = match existing_target {
-            Some(id) => id,
-            None => Person::create_of_kind(trimmed_name, target_kind)?,
+            Some(id) => {
+                capture.snapshot_person(&conn, id)?;
+                for &fid in &valid_ids {
+                    capture.snapshot_file_faces_for_person(&conn, fid, id, false)?;
+                }
+                id
+            }
+            None => {
+                let created = Person::create_of_kind(trimmed_name, target_kind)?;
+                capture.record_created_person(created);
+                created
+            }
         };
 
-        let added = t_sqlite::Face::add_manual_batch_with_conn(
+        let (added, created_face_ids) = t_sqlite::Face::add_manual_batch_with_conn_and_ids(
             &mut conn,
             &valid_ids,
             target_kind.face_kind(),
             target_id,
         )?;
+        for fid in created_face_ids {
+            capture.record_created_face(fid);
+        }
         refresh_person_thumbnails(&[Some(target_id)]);
+        let undo_id = undo_state.push(capture.finish(t_sqlite::current_db_path()));
         Ok(AssignFaceResult {
             person_id: target_id,
             added,
+            undo_id: Some(undo_id),
         })
     })
     .await
@@ -5890,10 +6075,35 @@ pub async fn add_manual_faces_batch(
 
 /// Delete a face/pet detection or manual tag. Returns its previous person id if any.
 #[tauri::command]
-pub async fn delete_face(face_id: i64) -> Result<Option<i64>, String> {
+pub async fn delete_face(
+    undo_state: State<'_, crate::t_face_undo::FaceUndoState>,
+    face_id: i64,
+) -> Result<Option<i64>, String> {
     let mut conn = t_sqlite::open_conn()?;
-    let old_person = t_sqlite::Face::delete_face_with_conn(&mut conn, face_id)
+    let mut capture = crate::t_face_undo::FaceUndoCapture::new();
+    let face_info: Option<(i64, Option<i64>)> = conn
+        .query_row(
+            "SELECT file_id, person_id FROM faces WHERE id = ?1",
+            rusqlite::params![face_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok();
+    if let Some((file_id, old_pid)) = face_info {
+        capture.snapshot_face_full(&conn, face_id)?;
+        capture.snapshot_rejections_for_face(&conn, face_id)?;
+        capture.snapshot_file_has_faces(&conn, file_id)?;
+        if let Some(pid) = old_pid {
+            capture.snapshot_person(&conn, pid)?;
+        }
+    }
+    let (old_person, dismissal_id) = t_sqlite::Face::delete_face_with_conn_and_dismissal(&mut conn, face_id)
         .map_err(|e| format!("Error while deleting face: {}", e))?;
+    if let Some(did) = dismissal_id {
+        capture.record_created_dismissal(did);
+    }
+    if !capture.is_empty() {
+        undo_state.push(capture.finish(t_sqlite::current_db_path()));
+    }
     refresh_person_thumbnails(&[old_person]);
     Ok(old_person)
 }

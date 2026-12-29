@@ -10337,6 +10337,8 @@ pub struct MergePersonsResult {
     pub target: Person,
     pub merged_person_ids: Vec<i64>,
     pub moved_face_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_id: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -10907,6 +10909,7 @@ impl Person {
     }
 
     /// Rename a person
+    #[allow(dead_code)]
     pub fn rename(person_id: i64, new_name: &str) -> Result<usize, String> {
         let conn = open_conn()?;
         Self::rename_with_conn(&conn, person_id, new_name)
@@ -11053,9 +11056,13 @@ impl Person {
     }
 
     /// Delete a person (faces will have person_id set to NULL)
+    #[allow(dead_code)]
     pub fn delete(person_id: i64) -> Result<usize, String> {
         let conn = open_conn()?;
+        Self::delete_with_conn(&conn, person_id)
+    }
 
+    pub(crate) fn delete_with_conn(conn: &Connection, person_id: i64) -> Result<usize, String> {
         // First, unlink all faces from this person
         conn.execute(
             "UPDATE faces SET person_id = NULL, confirmed = 0 WHERE person_id = ?1",
@@ -11178,6 +11185,7 @@ impl Person {
     /// All faces belonging to the source persons are reassigned to `target_id`,
     /// optional `new_name` is applied (or target keeps its name / adopts a source name if unnamed),
     /// missing target thumbnail is adopted from a source or regenerated, and source persons are deleted.
+    #[allow(dead_code)]
     pub fn merge(
         source_ids: &[i64],
         target_id: i64,
@@ -11388,6 +11396,7 @@ impl Person {
             },
             merged_person_ids,
             moved_face_count,
+            undo_id: None,
         })
     }
 }
@@ -11411,6 +11420,9 @@ pub struct Face {
     /// Detector species for pets ("cat" / "dog").
     #[serde(default)]
     pub species: Option<String>,
+    /// Total faces currently assigned to this face's person (for group-apply UI).
+    #[serde(default)]
+    pub person_face_count: Option<i64>,
 }
 
 /// Parse a stored embedding (little-endian f32 bytes) into a unit vector.
@@ -11542,6 +11554,16 @@ impl Face {
         kind: &str,
         person_id: i64,
     ) -> Result<usize, String> {
+        let (added, _) = Self::add_manual_batch_with_conn_and_ids(conn, file_ids, kind, person_id)?;
+        Ok(added)
+    }
+
+    pub(crate) fn add_manual_batch_with_conn_and_ids(
+        conn: &mut Connection,
+        file_ids: &[i64],
+        kind: &str,
+        person_id: i64,
+    ) -> Result<(usize, Vec<i64>), String> {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
@@ -11564,6 +11586,7 @@ impl Face {
 
         let mut seen = std::collections::HashSet::new();
         let mut added = 0usize;
+        let mut created_ids = Vec::new();
         for &file_id in file_ids {
             if file_id <= 0 || !seen.insert(file_id) {
                 continue;
@@ -11602,6 +11625,7 @@ impl Face {
                 params![file_id, person_id, now, kind],
             )
             .map_err(|e| e.to_string())?;
+            created_ids.push(tx.last_insert_rowid());
             tx.execute(
                 "UPDATE afiles SET has_faces = 1 WHERE id = ?1",
                 params![file_id],
@@ -11611,7 +11635,7 @@ impl Face {
         }
 
         tx.commit().map_err(|e| e.to_string())?;
-        Ok(added)
+        Ok((added, created_ids))
     }
 
     /// Delete a face/pet tag (e.g. a manual tag or dismissed box). When dismissing an
@@ -11621,6 +11645,14 @@ impl Face {
         conn: &mut Connection,
         face_id: i64,
     ) -> Result<Option<i64>, String> {
+        let (old_person, _) = Self::delete_face_with_conn_and_dismissal(conn, face_id)?;
+        Ok(old_person)
+    }
+
+    pub(crate) fn delete_face_with_conn_and_dismissal(
+        conn: &mut Connection,
+        face_id: i64,
+    ) -> Result<(Option<i64>, Option<i64>), String> {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
@@ -11634,6 +11666,7 @@ impl Face {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("Face {} not found", face_id))?;
 
+        let mut dismissal_id = None;
         if let Some(bbox_json) = bbox.as_deref() {
             if let Ok(parsed) = serde_json::from_str::<FaceBBox>(bbox_json) {
                 if !parsed.manual.unwrap_or(false) {
@@ -11641,11 +11674,16 @@ impl Face {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs() as i64)
                         .unwrap_or(0);
-                    let _ = tx.execute(
-                        "INSERT INTO face_dismissals (file_id, kind, bbox, created_at)
-                         VALUES (?1, ?2, ?3, ?4)",
-                        params![file_id, kind, bbox_json, now],
-                    );
+                    if tx
+                        .execute(
+                            "INSERT INTO face_dismissals (file_id, kind, bbox, created_at)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![file_id, kind, bbox_json, now],
+                        )
+                        .is_ok()
+                    {
+                        dismissal_id = Some(tx.last_insert_rowid());
+                    }
                 }
             }
         }
@@ -11672,7 +11710,7 @@ impl Face {
             .map_err(|e| e.to_string())?;
         }
         tx.commit().map_err(|e| e.to_string())?;
-        Ok(old_person)
+        Ok((old_person, dismissal_id))
     }
 
     /// Dismissed boxes of a file as (kind, (x, y, width, height)) so rescans skip them.
@@ -11872,7 +11910,8 @@ impl Face {
         let conn = open_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT f.id, f.file_id, f.bbox, NULL, f.person_id, f.created_at, p.name, f.confirmed, f.kind, f.species
+                "SELECT f.id, f.file_id, f.bbox, NULL, f.person_id, f.created_at, p.name, f.confirmed, f.kind, f.species,
+                        CASE WHEN f.person_id IS NOT NULL THEN (SELECT COUNT(*) FROM faces f2 WHERE f2.person_id = f.person_id) ELSE NULL END
                  FROM faces f
                  LEFT JOIN persons p ON f.person_id = p.id
                  WHERE f.file_id = ?1",
@@ -11892,6 +11931,7 @@ impl Face {
                     confirmed: row.get::<_, i64>(7)? != 0,
                     kind: row.get(8)?,
                     species: row.get(9)?,
+                    person_face_count: row.get(10)?,
                 })
             })
             .map_err(|e| e.to_string())?
@@ -12325,6 +12365,15 @@ impl Face {
         person_id: i64,
         seed_face_ids: &[i64],
     ) -> Result<usize, String> {
+        Self::expand_from_seeds_with_undo(conn, person_id, seed_face_ids, None)
+    }
+
+    pub(crate) fn expand_from_seeds_with_undo(
+        conn: &Connection,
+        person_id: i64,
+        seed_face_ids: &[i64],
+        mut undo: Option<&mut crate::t_face_undo::FaceUndoCapture>,
+    ) -> Result<usize, String> {
         const MAX_SEEDS: usize = 300;
         let load_embedding = |face_id: i64| -> Result<Option<Vec<f32>>, String> {
             conn.query_row("SELECT embedding FROM faces WHERE id = ?1", params![face_id], |row| {
@@ -12383,6 +12432,13 @@ impl Face {
         for (face_id, file_id, old, _) in candidates {
             if !used_files.insert(file_id) {
                 continue;
+            }
+            if let Some(cap) = undo.as_deref_mut() {
+                cap.snapshot_face_patch(conn, face_id, false)?;
+                if let Some(old_pid) = old {
+                    cap.snapshot_person(conn, old_pid)?;
+                    cap.snapshot_rejections_for_person(conn, old_pid)?;
+                }
             }
             added += conn
                 .execute(
@@ -12998,6 +13054,14 @@ pub(crate) fn clear_conn_pool() {
     if let Ok(mut pool) = CONN_POOL.lock() {
         pool.clear();
     }
+}
+
+pub(crate) fn current_db_path() -> String {
+    #[cfg(test)]
+    if let Some(path) = TEST_DB_PATH.with(|path| path.borrow().clone()) {
+        return path;
+    }
+    t_storage::get_current_db_path().unwrap_or_default()
 }
 
 pub(crate) fn open_conn() -> Result<PooledConn, String> {

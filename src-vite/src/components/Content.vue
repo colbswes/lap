@@ -815,6 +815,7 @@ import { clearDecodedImages, getImageNeighbors } from '@/common/viewerImages';
 import { defineAsyncComponent, ref, shallowRef, watch, computed, createVNode, onMounted, onBeforeUnmount, nextTick, render, markRaw } from 'vue';
 import { emit as tauriEmit, listen } from '@tauri-apps/api/event';
 import { personViewContext, PERSONS_CHANGED_EVENT } from '@/common/personContext';
+import { showFaceUndoToast } from '@/common/faceUndo';
 import { ask, open as openDialog } from '@tauri-apps/plugin-dialog';
 import { WebviewWindow, getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { PREVIEW_WINDOW_FOCUS_RESTORED } from '@/common/previewWindow';
@@ -2656,7 +2657,7 @@ async function removeFilesFromCurrentPerson(fileIds: number[]) {
     }
   }
   void tauriEmit(PERSONS_CHANGED_EVENT, { personId: context.id, source: 'content-remove' });
-  toast.success(t('menu.person.removed_from_person', { count: fileIds.length, name: context.name }));
+  showFaceUndoToast(t, t('menu.person.removed_from_person', { count: fileIds.length, name: context.name }));
 }
 
 async function removeSelectedFromCollection() {
@@ -11090,9 +11091,9 @@ const clickAddPerson = async (singleFile = false) => {
   };
 };
 
-function onAssignPersonChanged(payload: { personId: number | null; message: string }) {
+function onAssignPersonChanged(payload: { personId: number | null; message: string; undoId?: number | null }) {
   assignPersonTarget.value = null;
-  toast.success(payload.message);
+  showFaceUndoToast(t, payload.message, payload.undoId);
 }
 
 function onMetadataSaved(files: any[], changes: Record<string, string>) {

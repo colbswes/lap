@@ -7,6 +7,7 @@
       <TButton
         :icon="rawIconMenu"
         :buttonSize="smallIcon ? 'small' : 'medium'"
+        :buttonClasses="buttonClasses"
         :disabled="disabled"
         :tooltip="tooltip"
         @click="toggleDropdown" 
@@ -133,6 +134,10 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  buttonClasses: {
+    type: String,
+    default: '',
+  },
   tooltip: {
     type: String,
     default: '',
@@ -221,6 +226,7 @@ const open = async (x, y) => {
   isDropDown.value = true;
 
   await nextTick(); // Ensure menu is rendered before measuring
+  if (!menu.value) return;
 
   const menuRect = menu.value.getBoundingClientRect();
   

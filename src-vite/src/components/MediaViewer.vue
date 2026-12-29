@@ -515,6 +515,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { runPreviewWindowOperation, recoverPreviewWindowFocus } from '@/common/previewWindow';
 import { config, libConfig } from '@/common/config';
 import { useToast } from '@/common/toast';
+import { showFaceUndoToast } from '@/common/faceUndo';
 import { isWin, isMac, isLinux, getSlideShowInterval, getThumbUrl } from '@/common/utils';
 import { getShortcutLabel, ShortcutActionId, ShortcutPlatform, VIEW_BACKGROUND_SHORTCUTS } from '@/common/shortcuts';
 import { isOriginalUnavailable, setFileAccessibility } from '@/common/availability';
@@ -1423,6 +1424,11 @@ const handleOverlayPointerDown = (event: PointerEvent) => {
     resetOverlayPointer();
     return;
   }
+  // Clicking a face box or name tag (even one hanging past the photo edge) must not dismiss quick view.
+  if (imageRef.value?.isFaceAtPoint?.(event.clientX, event.clientY)) {
+    resetOverlayPointer();
+    return;
+  }
   const isBackdropTarget = isOverlayBackdropTarget(event);
   if (hasOpenMenu.value && isBackdropTarget) {
     resetOverlayPointer();
@@ -1514,6 +1520,7 @@ interface VideoFaceTag {
   file_id: number;
   person_id: number | null;
   person_name: string | null;
+  person_face_count: number | null;
   kind: string;
   manual: boolean;
   thumbnail: string;
@@ -1562,6 +1569,7 @@ async function loadVideoFaces(fileId: number) {
         file_id: fileId,
         person_id: personId,
         person_name: face.person_name || null,
+        person_face_count: face.person_face_count != null ? Number(face.person_face_count) : null,
         kind: face.kind || 'face',
         manual: Boolean(parsedBbox?.manual || !hasBox),
         thumbnail,
@@ -1591,6 +1599,7 @@ function openVideoAssignFace(face: VideoFaceTag) {
     file_id: face.file_id,
     person_id: face.person_id,
     person_name: face.person_name,
+    person_face_count: face.person_face_count,
     thumbnail: face.thumbnail,
     kind: face.kind,
     manual: face.manual,
@@ -1639,9 +1648,9 @@ async function handleScanCurrentVideo() {
   }
 }
 
-function onVideoFaceChanged(payload: { personId: number | null; message: string }) {
+function onVideoFaceChanged(payload: { personId: number | null; message: string; undoId?: number | null }) {
   videoAssignFace.value = null;
-  toast.success(payload.message);
+  showFaceUndoToast(t, payload.message, payload.undoId);
   const fileId = Number(videoFile.value?.id || 0);
   if (fileId) void loadVideoFaces(fileId);
 }
