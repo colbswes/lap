@@ -28,7 +28,28 @@ pub struct FaceIndexProgress {
     pub current: usize,
     pub total: usize,
     pub faces_found: usize,
+    pub album: Option<FaceAlbumProgress>,
     pub phase: String,
+}
+
+#[derive(Clone, serde::Serialize)]
+pub struct FaceAlbumProgress {
+    id: i64,
+    name: String,
+    saved: usize,
+    total: usize,
+}
+
+fn saved_album_progress(conn: &rusqlite::Connection, id: i64) -> Option<FaceAlbumProgress> {
+    conn.query_row(
+        "SELECT al.name, COUNT(CASE WHEN a.has_faces > 0 THEN 1 END), COUNT(*)
+         FROM albums al JOIN afolders f ON f.album_id = al.id
+         JOIN afiles a ON a.folder_id = f.id
+         WHERE al.id = ?1 AND a.file_type = 1 AND a.width IS NOT NULL AND a.height IS NOT NULL
+         GROUP BY al.id",
+        [id],
+        |r| Ok(FaceAlbumProgress { id, name: r.get(0)?, saved: r.get(1)?, total: r.get(2)? }),
+    ).ok()
 }
 
 #[derive(Clone)]
@@ -1287,6 +1308,7 @@ pub fn run_face_indexing(
     // Reset progress
     {
         let mut progress = progress_token.lock().unwrap();
+        progress.album = None;
         progress.current = 0;
         progress.total = 0;
         progress.faces_found = 0;
@@ -1352,6 +1374,7 @@ pub fn run_face_indexing(
             }
         };
 
+        let batch = crate::t_utils::AnalysisBatch::start();
         let files = match t_sqlite::Face::get_image_files_for_faces_on(&db_conn, rescan) {
             Ok(f) => f,
             Err(e) => {
@@ -1370,7 +1393,13 @@ pub fn run_face_indexing(
             }
         };
 
-        let total_files = processed_count + files.len();
+        let mut total_files = processed_count + files.len();
+        let mut files = std::collections::VecDeque::from(files);
+        let source_albums: std::collections::HashSet<_> = files.iter().map(|row| row.5).collect();
+        let all_removed = || !source_albums.is_empty() && source_albums.iter().all(|&id| batch.cancelled(id));
+        let mut last_update = std::time::Instant::now();
+        let mut active_album = None;
+        let mut affected = false;
         let mut total_faces = existing_faces_count;
         let mut current = processed_count;
 
@@ -1395,12 +1424,19 @@ pub fn run_face_indexing(
 
         // 3. Image Processing Loop
         let mut cancelled = false;
-        for (file_id, file_path, width, height, rotate) in files {
+        while let Some((file_id, file_path, width, height, rotate, album_id)) = files.pop_front() {
             if *cancel_token.lock().unwrap() {
                 cancelled = true;
                 break;
             }
 
+            if batch.cancelled(album_id) {
+                affected = true;
+                files.retain(|row| !batch.cancelled(row.5));
+                total_files = current + files.len();
+                progress_token.lock().unwrap().total = total_files;
+                continue;
+            }
             current += 1;
 
             // The album may have been removed since we collected the work list.
@@ -1446,6 +1482,12 @@ pub fn run_face_indexing(
                 }
                 continue;
             };
+            if batch.cancelled(album_id) {
+                affected = true;
+                current -= 1;
+                total_files -= 1;
+                continue;
+            }
             let mut engine = face_state.0.lock().unwrap();
             // Boxes come back in the stored upright frame, with the in-app rotation applied
             // for detection only.
@@ -1457,6 +1499,12 @@ pub fn run_face_indexing(
                 false,
             );
             drop(engine);
+            if batch.cancelled(album_id) {
+                affected = true;
+                current -= 1;
+                total_files -= 1;
+                continue;
+            }
 
             match process_result {
                 Ok(mut faces) => {
@@ -1501,26 +1549,36 @@ pub fn run_face_indexing(
                 }
             }
 
-            // Periodic progress update (every 10 files or at end)
-            if current % 10 == 0 || current == total_files {
-                {
+            // The pass counter includes attempts. Show committed results separately
+            // and refresh them periodically without counting the album per image.
+            let refresh_album = active_album != Some(album_id) || current == total_files
+                || last_update.elapsed() >= std::time::Duration::from_secs(5);
+            if current % 10 == 0 || refresh_album {
+                if refresh_album {
+                    let album = saved_album_progress(&db_conn, album_id);
+                    progress_token.lock().unwrap().album = album;
+                    active_album = Some(album_id);
+                    last_update = std::time::Instant::now();
+                }
+                let snapshot = {
                     let mut progress = progress_token.lock().unwrap();
                     progress.current = current;
+                    progress.total = total_files;
                     progress.faces_found = total_faces;
-                }
-
-                let _ = app_handle.emit(
-                    "face_index_progress",
-                    serde_json::json!({
-                        "current": current,
-                        "total": total_files,
-                        "faces_found": total_faces,
-                        "phase": "indexing"
-                    }),
-                );
+                    progress.clone()
+                };
+                let _ = app_handle.emit("face_index_progress", snapshot);
             }
         }
 
+        // Do not run clustering for a discarded album. Leave the global
+        // cancellation flag untouched so auto-analysis can pick up new IDs.
+        cancelled |= all_removed();
+        if affected && !cancelled {
+            let (processed, stored) = t_sqlite::Face::get_stats().unwrap_or((current, total_faces));
+            total_faces = stored;
+            cancelled = processed == 0 || stored == 0;
+        }
         if cancelled {
             let _ = app_handle.emit(
                 "face_index_finished",
@@ -1550,12 +1608,24 @@ pub fn run_face_indexing(
             }),
         );
 
+        // Clustering also uses previously indexed photos outside this pass.
+        // Don't interrupt their assignments when only the new album is removed.
+        let cluster_albums = db_conn.prepare(
+            "SELECT DISTINCT f.album_id FROM faces d JOIN afiles a ON d.file_id = a.id
+             JOIN afolders f ON f.id = a.folder_id"
+        ).and_then(|mut stmt| {
+            stmt.query_map([], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()
+        }).unwrap_or_default();
+        let cluster_removed = || !cluster_albums.is_empty()
+            && cluster_albums.iter().all(|&id| batch.cancelled(id));
+
         // People and pets cluster separately (different embeddings and thresholds).
         let mut total_persons = 0;
         for (kind, threshold) in [
             (t_sqlite::PersonKind::Person, epsilon),
             (t_sqlite::PersonKind::Pet, t_common::PET_CLUSTER_THRESHOLD),
         ] {
+            if cluster_removed() { break; }
             let cancel_token_cluster = cancel_token.clone();
             match t_cluster::cluster_faces(
                 threshold,
@@ -1572,14 +1642,14 @@ pub fn run_face_indexing(
                 },
                 || {
                     // Check if user has cancelled
-                    *cancel_token_cluster.lock().unwrap()
+                    *cancel_token_cluster.lock().unwrap() || cluster_removed()
                 },
             ) {
                 Ok(count) => total_persons += count,
                 Err(e) => eprintln!("Clustering {} failed: {}", kind.as_str(), e),
             }
         }
-        let cancelled_during_cluster = *cancel_token.lock().unwrap();
+        let cancelled_during_cluster = *cancel_token.lock().unwrap() || cluster_removed();
 
         // 5. Finished
         let _ = app_handle.emit(
@@ -1632,6 +1702,44 @@ fn store_detections(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn face_progress_tracks_the_new_album_at_the_same_path() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE albums(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT);
+             CREATE TABLE afolders(id INTEGER PRIMARY KEY, album_id INTEGER, path TEXT);
+             CREATE TABLE afiles(id INTEGER PRIMARY KEY, folder_id INTEGER, name TEXT, file_type INTEGER,
+                 width INTEGER, height INTEGER, rotate INTEGER, has_faces INTEGER);
+             INSERT INTO albums VALUES(1, 'Pictures'), (2, 'Other');
+             INSERT INTO afolders VALUES(1, 1, '/Pictures'), (2, 2, '/Other');
+             INSERT INTO afiles VALUES(1, 1, 'a.jpg', 1, 100, 100, 0, 1),
+                                      (2, 2, 'b.jpg', 1, 100, 100, 0, 0);"
+        ).unwrap();
+        let old = crate::t_utils::AnalysisBatch::start();
+        assert_eq!(saved_album_progress(&db, 1).unwrap().saved, 1);
+        let guard = crate::t_utils::AlbumRemovalGuard::acquire(1);
+        db.execute_batch(
+            "DELETE FROM afiles WHERE folder_id=1;
+             DELETE FROM afolders WHERE album_id=1;
+             DELETE FROM albums WHERE id=1;"
+        ).unwrap();
+        drop(guard);
+        db.execute_batch(
+            "INSERT INTO albums(name) VALUES('Pictures');
+             INSERT INTO afolders VALUES(3, 3, '/Pictures');
+             INSERT INTO afiles VALUES(3, 3, 'a.jpg', 1, 100, 100, 0, 0);"
+        ).unwrap();
+        assert!(old.cancelled(1));
+        assert!(!old.cancelled(2));
+        assert!(!old.cancelled(3));
+        assert!(saved_album_progress(&db, 1).is_none());
+        assert_eq!(saved_album_progress(&db, 3).unwrap().saved, 0);
+        store_detections(&db, 3, &[], false).unwrap();
+        let new = saved_album_progress(&db, 3).unwrap();
+        assert_eq!((new.id, new.saved, new.total), (3, 1, 1));
+        assert_eq!(saved_album_progress(&db, 2).unwrap().saved, 0);
+    }
 
     #[test]
     fn removed_and_reimported_photo_rejects_stale_detections() {

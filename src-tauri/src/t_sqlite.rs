@@ -12434,20 +12434,19 @@ impl Face {
         Ok(ids)
     }
 
-    /// Image files for face detection as (id, file_path, width, height): only unscanned
-    /// ones, or every image (`include_scanned`) when rescanning for faces missed earlier.
-    /// Image files to scan as (id, path, upright width, upright height, in-app rotation).
+    /// Unscanned images (or all on rescan) as id, path, upright width and height,
+    /// in-app rotation, and owning album id for cancellation.
     pub(crate) fn get_image_files_for_faces_on(
         conn: &Connection,
         include_scanned: bool,
-    ) -> Result<Vec<(i64, String, i64, i64, i64)>, String> {
+    ) -> Result<Vec<(i64, String, i64, i64, i64, i64)>, String> {
         let scanned_filter = if include_scanned {
             ""
         } else {
             "AND (a.has_faces IS NULL OR a.has_faces = 0)"
         };
         let sql = format!(
-            "SELECT a.id, f.path || '/' || a.name as file_path, a.width, a.height, IFNULL(a.rotate, 0)
+            "SELECT a.id, f.path || '/' || a.name as file_path, a.width, a.height, IFNULL(a.rotate, 0), f.album_id
              FROM afiles a
              JOIN afolders f ON a.folder_id = f.id
              JOIN albums al ON al.id = f.album_id
@@ -12462,7 +12461,7 @@ impl Face {
 
         let files = stmt
             .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
             })
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()

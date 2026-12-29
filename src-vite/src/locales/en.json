@@ -362,7 +362,8 @@
   },
   "face_index": {
     "start": "Index faces",
-    "indexing": "Indexing faces... {current}/{total}",
+    "indexing": "Checking faces across library… {current}/{total}",
+    "saved": "Face checks saved for {saved} of {total} photos",
     "clustering": "Clustering faces...",
     "faces_found": "{count} faces found",
     "cluster_graph": "Building similarity graph: {percent}%",
@@ -372,7 +373,7 @@
     "cluster_thumbnail": "Generating thumbnails...",
     "cancel": "Cancel",
     "incomplete": "Face indexing incomplete ({count} photos unprocessed)",
-    "resume": "Resume indexing"
+    "resume": "Check remaining photos"
   },
   "favorite": {
     "mixed": "Mixed",

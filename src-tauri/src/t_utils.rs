@@ -2486,6 +2486,29 @@ static ALBUM_SYNC_LOCKS: Lazy<Mutex<HashMap<i64, Arc<Mutex<()>>>>> =
 
 static REMOVING_ALBUMS: Lazy<Mutex<HashMap<i64, usize>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
+// Library-wide workers snapshot multiple albums. Remember removals for the
+// lifetime of each snapshot, even after the removal guard has been dropped.
+type RemovedAlbums = Mutex<HashSet<i64>>;
+static ANALYSIS_BATCHES: Lazy<Mutex<Vec<std::sync::Weak<RemovedAlbums>>>> =
+    Lazy::new(|| Mutex::new(Vec::new()));
+
+pub(crate) struct AnalysisBatch(Arc<RemovedAlbums>);
+
+impl AnalysisBatch {
+    pub(crate) fn start() -> Self {
+        let mut batches = ANALYSIS_BATCHES.lock().unwrap();
+        let removed = REMOVING_ALBUMS.lock().unwrap().keys().copied().collect();
+        let batch = Arc::new(Mutex::new(removed));
+        batches.retain(|weak| weak.strong_count() > 0);
+        batches.push(Arc::downgrade(&batch));
+        Self(batch)
+    }
+
+    pub(crate) fn cancelled(&self, album_id: i64) -> bool {
+        self.0.lock().unwrap().contains(&album_id)
+    }
+}
+
 struct AlbumScanGuard {
     album_id: i64,
 }
@@ -2525,6 +2548,9 @@ impl AlbumRemovalGuard {
             .unwrap()
             .entry(album_id)
             .or_default() += 1;
+        for batch in ANALYSIS_BATCHES.lock().unwrap().iter().filter_map(|w| w.upgrade()) {
+            batch.lock().unwrap().insert(album_id);
+        }
         Self { album_id }
     }
 }
@@ -5075,6 +5101,19 @@ pub async fn index_album_worker(
 #[cfg(test)]
 mod album_scan_filter_tests {
     use super::*;
+
+    #[test]
+    fn removing_album_cancels_old_batches_only_for_that_album() {
+        let old = AnalysisBatch::start();
+        let guard = AlbumRemovalGuard::acquire(910001);
+        let during = AnalysisBatch::start();
+        drop(guard);
+        for batch in [old, during] {
+            assert!(batch.cancelled(910001));
+            assert!(!batch.cancelled(910002));
+        }
+        assert!(!AnalysisBatch::start().cancelled(910001));
+    }
 
     #[test]
     fn album_filters_probe_pixels_before_indexing_and_counting() {

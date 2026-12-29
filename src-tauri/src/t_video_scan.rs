@@ -64,6 +64,7 @@ const STANDALONE_VIDEO: &str = "a.file_type = 2
 
 #[derive(Clone)]
 struct VideoFile {
+    album_id: i64,
     id: i64,
     path: String,
     duration: Option<i64>,
@@ -79,7 +80,7 @@ pub(crate) fn pending_ids() -> Result<Vec<i64>, String> {
 fn videos_to_scan(conn: &Connection) -> Result<Vec<VideoFile>, String> {
     let sql = format!(
         "SELECT a.id, f.path || '/' || a.name, a.duration, a.width, a.height,
-                (COALESCE(al.scan_flags, 3) & {}) != 0
+                (COALESCE(al.scan_flags, 3) & {}) != 0, f.album_id
          FROM afiles a
          JOIN afolders f ON a.folder_id = f.id
          JOIN albums al ON al.id = f.album_id
@@ -95,6 +96,7 @@ fn videos_to_scan(conn: &Connection) -> Result<Vec<VideoFile>, String> {
     let rows = stmt
         .query_map([], |row| {
             Ok(VideoFile {
+                album_id: row.get(6)?,
                 id: row.get(0)?,
                 path: row.get(1)?,
                 duration: row.get(2)?,
@@ -309,7 +311,7 @@ async fn analyze_video<E, D>(
     video: &VideoFile,
     prompts: &[Vec<f32>],
     refs: &[(i64, Vec<Vec<f32>>)],
-    cancel: &AtomicBool,
+    cancelled: impl Fn() -> bool,
     mut embed: E,
     mut detect: D,
 ) -> Option<VideoAnalysis>
@@ -325,7 +327,7 @@ where
     let mut frame_embeds: Vec<(u64, Vec<f32>)> = Vec::new();
     let mut frame_faces: Vec<(u64, Vec<t_face::FaceData>, (u32, u32))> = Vec::new();
     for ts in t_video::sample_timestamps(duration, t_common::VIDEO_SCAN_INTERVAL_SECS, t_common::VIDEO_SCAN_MAX_FRAMES) {
-        if cancel.load(Ordering::SeqCst) {
+        if cancelled() {
             return None;
         }
         let Ok(Some(jpeg)) = t_video::get_video_frame_at(&video.path, ts, t_common::VIDEO_SCAN_FRAME_SIZE).await else {
@@ -342,7 +344,7 @@ where
             }
         }
     }
-    if cancel.load(Ordering::SeqCst) {
+    if cancelled() {
         return None;
     }
 
@@ -440,6 +442,7 @@ async fn run(app: &AppHandle, state: &VideoScanState) -> Result<(), String> {
 
     let mut conn = t_sqlite::open_conn()?;
     let refs = named_person_refs(&conn)?;
+    let batch = crate::t_utils::AnalysisBatch::start();
     let videos = videos_to_scan(&conn)?;
     state.progress.lock().unwrap().total = videos.len();
     let emit = |p: &VideoScanProgress| {
@@ -450,6 +453,10 @@ async fn run(app: &AppHandle, state: &VideoScanState) -> Result<(), String> {
     for video in &videos {
         if state.cancel.load(Ordering::SeqCst) {
             break;
+        }
+        if batch.cancelled(video.album_id) {
+            state.progress.lock().unwrap().total -= 1;
+            continue;
         }
         let embed = |jpeg: &[u8]| {
             let ai = app.state::<t_ai::AiState>();
@@ -473,7 +480,13 @@ async fn run(app: &AppHandle, state: &VideoScanState) -> Result<(), String> {
             video
         };
         let video_refs: &[(i64, Vec<Vec<f32>>)] = if video.scan_faces { &refs } else { &[] };
-        let Some(analysis) = analyze_video(video, &prompts, video_refs, &state.cancel, embed, detect).await else {
+        let cancelled = || state.cancel.load(Ordering::SeqCst) || batch.cancelled(video.album_id);
+        let analysis = analyze_video(video, &prompts, video_refs, cancelled, embed, detect).await;
+        if batch.cancelled(video.album_id) {
+            state.progress.lock().unwrap().total -= 1;
+            continue;
+        }
+        let Some(analysis) = analysis else {
             break; // cancelled: a half-sampled video is rescanned next time
         };
         let VideoAnalysis { frames: frame_embeds, concert_score, hits } = analysis;
@@ -567,7 +580,7 @@ mod tests {
                     .query_row(
                         "SELECT group_concat(DISTINCT c.kind) FROM acollections_files cf JOIN acollections c ON c.id = cf.collection_id WHERE cf.file_id = ?1",
                         [video.id], |r| r.get(0)).unwrap();
-                let a = analyze_video(video, &prompts, &refs, &cancel,
+                let a = analyze_video(video, &prompts, &refs, || cancel.load(Ordering::SeqCst),
                     |b| ai.encode_image_from_bytes(b),
                     |b| faces.process_image_from_bytes(b)).await.unwrap();
                 let people: Vec<String> = a.hits.iter()

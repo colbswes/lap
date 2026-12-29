@@ -119,6 +119,7 @@ async fn main() {
                 current: 0,
                 total: 0,
                 faces_found: 0,
+                album: None,
                 phase: "indexing".to_string(),
             }),
         )))

@@ -21,6 +21,10 @@
               : $t('face_index.indexing', { current: indexProgress.current.toLocaleString(), total: indexProgress.total.toLocaleString() }) 
             }}
           </span>
+          <div v-if="indexProgress.phase === 'indexing' && indexProgress.album" class="text-xs text-center mt-2 max-w-full">
+            <div class="truncate font-medium">{{ indexProgress.album.name }} #{{ indexProgress.album.id }}</div>
+            {{ $t('face_index.saved', { saved: indexProgress.album.saved.toLocaleString(), total: indexProgress.album.total.toLocaleString() }) }}
+          </div>
           <span v-if="indexProgress.phase === 'clustering' && clusterProgressText" class="text-xs text-center mt-1">
             {{ clusterProgressText }}
           </span>
@@ -382,7 +386,13 @@ const isRenamingPerson = ref(false);
 const originalPersonName = ref('');
 const personInputRef = ref<HTMLInputElement[]>([]);
 const isIndexing = ref(false);
-const indexProgress = ref({
+const indexProgress = ref<{
+  current: number;
+  total: number;
+  faces_found: number;
+  phase: string;
+  album?: { id: number; name: string; saved: number; total: number } | null;
+}>({
   current: 0,
   total: 0,
   faces_found: 0,

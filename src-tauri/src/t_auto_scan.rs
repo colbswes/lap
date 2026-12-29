@@ -63,7 +63,7 @@ const ANALYSIS_SETTLE: Duration = Duration::from_secs(2);
 const ANALYSIS_MAX_SETTLE: Duration = Duration::from_secs(10);
 
 const EMBED_PENDING_SQL: &str =
-    "SELECT a.id FROM afiles a
+    "SELECT a.id, f.album_id FROM afiles a
      JOIN afolders f ON f.id = a.folder_id
      JOIN albums al ON al.id = f.album_id
      WHERE a.file_type IN (1, 3) AND a.embeds IS NULL
@@ -305,6 +305,7 @@ fn pending_thumbs_on(conn: &rusqlite::Connection) -> Result<Vec<PendingThumb>, S
 /// imported items paint quickly and downstream embeddings can reuse the cached
 /// thumbnail. Returns `true` if new items arrived while this batch ran.
 fn generate_thumbnails(app: &AppHandle, options: ThumbOptions) -> Result<bool, String> {
+    let batch = t_utils::AnalysisBatch::start();
     let all_items = pending_thumbs()?;
     let all_ids: Vec<i64> = all_items.iter().map(|item| item.file_id).collect();
     let new_ids: HashSet<i64> = filter_new(THUMBNAILS, &all_ids).into_iter().collect();
@@ -323,6 +324,7 @@ fn generate_thumbnails(app: &AppHandle, options: ThumbOptions) -> Result<bool, S
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
+            let batch = &batch;
             let items = &items;
             let library_id = &library_id;
             let next_index = &next_index;
@@ -330,6 +332,7 @@ fn generate_thumbnails(app: &AppHandle, options: ThumbOptions) -> Result<bool, S
             scope.spawn(move || loop {
                 let idx = next_index.fetch_add(1, Ordering::Relaxed);
                 let Some(item) = items.get(idx) else { break };
+                if batch.cancelled(item.album_id) { continue; }
                 let had_error = item.prev_error != 0;
                 let result = t_cmds::with_current_library(library_id, || {
                     t_sqlite::AThumb::get_or_create_thumb(
@@ -395,7 +398,15 @@ fn pending_ids(sql: &str) -> Result<Vec<i64>, String> {
 
 /// Image-search / smart-tag embeddings for images that don't have one.
 fn embed_pending(app: &AppHandle) -> Result<bool, String> {
-    let ids = filter_new(EMBEDDINGS, &pending_ids(EMBED_PENDING_SQL)?);
+    let batch = t_utils::AnalysisBatch::start();
+    let pending = {
+        let conn = t_sqlite::open_conn()?;
+        let mut stmt = conn.prepare(EMBED_PENDING_SQL).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    let ids = filter_new(EMBEDDINGS, &pending.iter().map(|row| row.0).collect::<Vec<_>>());
     if ids.is_empty() {
         return Ok(false);
     }
@@ -403,11 +414,13 @@ fn embed_pending(app: &AppHandle) -> Result<bool, String> {
     t_startup::ensure_ai(app, None)?;
     let state = app.state::<t_ai::AiState>();
     let mut failed = 0;
-    for id in &ids {
+    let selected: HashSet<_> = ids.iter().copied().collect();
+    for (id, album_id) in pending {
+        if !selected.contains(&id) || batch.cancelled(album_id) { continue; }
         if current_library() != library_id {
             return Ok(false);
         }
-        if t_sqlite::AFile::generate_embedding(&state, *id).is_err() {
+        if t_sqlite::AFile::generate_embedding(&state, id).is_err() {
             failed += 1;
         }
     }
