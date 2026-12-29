@@ -238,6 +238,18 @@ fn decode_primary_rgb(file_path: &str) -> Result<(Vec<u8>, u32, u32, u32), Strin
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
+pub fn decode_heif_to_dynamic_image(path: &std::path::Path) -> Result<DynamicImage, String> {
+    let file_path = path.to_str().ok_or("Invalid UTF-8 in HEIF path")?;
+    match decode_primary_rgb(file_path) {
+        Ok((rgb, width, height, _)) => image::RgbImage::from_raw(width, height, rgb)
+            .map(DynamicImage::ImageRgb8)
+            .ok_or_else(|| "Invalid libheif RGB buffer".to_string()),
+        Err(err) => crate::t_video::decode_heif_frame(file_path)
+            .map_err(|fallback| format!("libheif: {err}, FFmpeg: {fallback}")),
+    }
+}
+
 pub fn get_heif_thumbnail(
     file_path: &str,
     _orientation: i32,
@@ -314,6 +326,28 @@ fn heif_fallback(file_path: &str, max_size: u32) -> Result<Option<Vec<u8>>, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_decodes_primary_image_at_native_size() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("third_party/libheif/examples/example.heic");
+        let img = decode_heif_to_dynamic_image(&path).unwrap();
+        assert_eq!((img.width(), img.height()), (1280, 854));
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg and ffprobe on PATH"]
+    fn export_fallback_preserves_size_and_pixels() {
+        let path = std::env::temp_dir().join(format!("lap-export-{}.heic", std::process::id()));
+        let img = image::RgbImage::from_pixel(513, 257, image::Rgb([23, 57, 99]));
+        img.save_with_format(&path, image::ImageFormat::Png).unwrap();
+        let result = tauri::async_runtime::block_on(tauri::async_runtime::spawn_blocking(move || {
+            let result = decode_heif_to_dynamic_image(&path);
+            let _ = std::fs::remove_file(path);
+            result
+        }));
+        assert_eq!(result.unwrap().unwrap().into_rgb8(), img);
+    }
 
     #[test]
     fn test_heif_fallback_nonexistent_file() {

@@ -451,13 +451,36 @@ fn heif_primary_image(probe: &Value) -> Result<(String, &Value), String> {
     }
 }
 
-async fn run_thumbnail_command(
+#[cfg(any(not(target_os = "macos"), test))]
+pub fn decode_heif_frame(file_path: &str) -> Result<image::DynamicImage, String> {
+    tauri::async_runtime::block_on(async {
+        let probe = probe_json_async(file_path).await?;
+        let (stream_map, _) = heif_primary_image(&probe)?;
+        // Keep the full grid at native size and avoid a second lossy JPEG encode.
+        let bytes = run_frame_command(
+            file_path,
+            &thumbnail_ffmpeg_threads().to_string(),
+            "null",
+            &stream_map,
+            ThumbnailStrategy::FirstFrame,
+            Instant::now() + Duration::from_secs(30),
+            "png",
+        )
+        .await?
+        .ok_or("FFmpeg returned no HEIF frame")?;
+        image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+            .map_err(|err| err.to_string())
+    })
+}
+
+async fn run_frame_command(
     file_path: &str,
     ffmpeg_threads: &str,
     filter: &str,
     stream_map: &str,
     strategy: ThumbnailStrategy,
     deadline: Instant,
+    codec: &str,
 ) -> Result<Option<Vec<u8>>, String> {
     let mut cmd = ffmpeg_command(false);
 
@@ -482,7 +505,7 @@ async fn run_thumbnail_command(
         "-an",
         "-sn",
         "-c:v",
-        "mjpeg",
+        codec,
         "-f",
         "image2",
         "-threads",
@@ -582,8 +605,8 @@ pub async fn get_video_thumbnail(
             // Keep five seconds for the original extraction if conversion fails
             // or stalls. A fast failure leaves the rest of the budget available.
             let conversion_deadline = deadline - Duration::from_secs(5);
-            match run_thumbnail_command(
-                file_path, ffmpeg_threads, hlg_filter, stream_map, strategy, conversion_deadline,
+            match run_frame_command(
+                file_path, ffmpeg_threads, hlg_filter, stream_map, strategy, conversion_deadline, "mjpeg",
             )
             .await
             {
@@ -594,7 +617,7 @@ pub async fn get_video_thumbnail(
             }
         }
         // Let the original extraction's error drive the existing seek retries.
-        run_thumbnail_command(file_path, ffmpeg_threads, filter, stream_map, strategy, deadline)
+        run_frame_command(file_path, ffmpeg_threads, filter, stream_map, strategy, deadline, "mjpeg")
             .await
     };
 
@@ -630,10 +653,10 @@ pub async fn get_video_frame_at(file_path: &str, secs: u64, size: u32) -> Result
     let threads = thumbnail_ffmpeg_threads().to_string();
     let filter = format!("scale=w={size}:h={size}:force_original_aspect_ratio=decrease");
     let strategy = if secs == 0 { ThumbnailStrategy::FirstFrame } else { ThumbnailStrategy::FastSeek(secs) };
-    match run_thumbnail_command(file_path, &threads, &filter, "0:v:0", strategy, Instant::now() + Duration::from_secs(20)).await {
+    match run_frame_command(file_path, &threads, &filter, "0:v:0", strategy, Instant::now() + Duration::from_secs(20), "mjpeg").await {
         Ok(Some(frame)) => Ok(Some(frame)),
         // Seeking past the last keyframe of some files yields nothing; fall back to decoding.
-        _ if secs > 0 => run_thumbnail_command(file_path, &threads, &filter, "0:v:0", ThumbnailStrategy::SlowSeek(secs), Instant::now() + Duration::from_secs(30)).await,
+        _ if secs > 0 => run_frame_command(file_path, &threads, &filter, "0:v:0", ThumbnailStrategy::SlowSeek(secs), Instant::now() + Duration::from_secs(30), "mjpeg").await,
         other => other,
     }
 }
