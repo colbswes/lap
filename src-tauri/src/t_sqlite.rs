@@ -12437,10 +12437,6 @@ impl Face {
     /// Image files for face detection as (id, file_path, width, height): only unscanned
     /// ones, or every image (`include_scanned`) when rescanning for faces missed earlier.
     /// Image files to scan as (id, path, upright width, upright height, in-app rotation).
-    pub fn get_image_files_for_faces(include_scanned: bool) -> Result<Vec<(i64, String, i64, i64, i64)>, String> {
-        Self::get_image_files_for_faces_on(&*open_conn()?, include_scanned)
-    }
-
     pub(crate) fn get_image_files_for_faces_on(
         conn: &Connection,
         include_scanned: bool,
@@ -12480,13 +12476,13 @@ impl Face {
         conn: &Connection,
         file_id: i64,
         status: i32,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         conn.execute(
             "UPDATE afiles SET has_faces = ?1 WHERE id = ?2",
             params![status, file_id],
         )
-        .map_err(|e| e.to_string())?;
-        Ok(())
+        .map(|updated| updated != 0)
+        .map_err(|e| e.to_string())
     }
 
     /// Get statistics for face indexing

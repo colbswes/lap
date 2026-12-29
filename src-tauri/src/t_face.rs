@@ -1334,7 +1334,25 @@ pub fn run_face_indexing(
         // A rescan revisits every image (keeping stored faces), so progress starts at zero.
         let processed_count = if rescan { 0 } else { processed_count };
 
-        let files = match t_sqlite::Face::get_image_files_for_faces(rescan) {
+        let db_conn = match t_sqlite::open_conn() {
+            Ok(conn) => conn,
+            Err(e) => {
+                eprintln!("Failed to open DB connection for face indexing: {}", e);
+                let _ = app_handle.emit(
+                    "face_index_finished",
+                    serde_json::json!({
+                        "total_faces": 0,
+                        "total_persons": 0,
+                        "cancelled": false,
+                        "error": e
+                    }),
+                );
+                reset_status();
+                return;
+            }
+        };
+
+        let files = match t_sqlite::Face::get_image_files_for_faces_on(&db_conn, rescan) {
             Ok(f) => f,
             Err(e) => {
                 eprintln!("Failed to get unprocessed files: {}", e);
@@ -1377,24 +1395,6 @@ pub fn run_face_indexing(
 
         // 3. Image Processing Loop
         let mut cancelled = false;
-        let db_conn = match t_sqlite::open_conn() {
-            Ok(conn) => conn,
-            Err(e) => {
-                eprintln!("Failed to open DB connection for face indexing: {}", e);
-                let _ = app_handle.emit(
-                    "face_index_finished",
-                    serde_json::json!({
-                        "total_faces": 0,
-                        "total_persons": 0,
-                        "cancelled": false,
-                        "error": e
-                    }),
-                );
-                reset_status();
-                return;
-            }
-        };
-
         for (file_id, file_path, width, height, rotate) in files {
             if *cancel_token.lock().unwrap() {
                 cancelled = true;
@@ -1402,6 +1402,13 @@ pub fn run_face_indexing(
             }
 
             current += 1;
+
+            // The album may have been removed since we collected the work list.
+            if matches!(db_conn.query_row(
+                "SELECT 1 FROM afiles WHERE id = ?1", [file_id], |_| Ok(())
+            ), Err(rusqlite::Error::QueryReturnedNoRows)) {
+                continue;
+            }
 
             // Prefer a large, orientation-corrected decode of the local original: small
             // stored thumbnails leave background faces only a few pixels wide for the
@@ -1475,49 +1482,9 @@ pub fn run_face_indexing(
                         });
                     }
 
-                    let has_faces = !faces.is_empty();
-                    let status = if has_faces || already_had_faces { 1 } else { 2 };
-
-                    if let Err(e) =
-                        t_sqlite::Face::mark_scanned_with_conn(&db_conn, file_id, status)
-                    {
-                        eprintln!("Failed to mark file {} as scanned: {}", file_id, e);
-                    }
-
-                    if has_faces {
-                        for face_data in &faces {
-                            let bbox_json = serde_json::json!({
-                                "x": face_data.bbox.x,
-                                "y": face_data.bbox.y,
-                                "width": face_data.bbox.width,
-                                "height": face_data.bbox.height,
-                                "confidence": face_data.bbox.confidence,
-                            })
-                            .to_string();
-
-                            match t_sqlite::Face::add_with_conn(
-                                &db_conn,
-                                file_id,
-                                &bbox_json,
-                                &face_data.embedding,
-                                face_data.low_quality,
-                                face_data.kind,
-                                face_data.species,
-                            ) {
-                                Ok(_) => {
-                                    total_faces += 1;
-                                    if face_data.kind == "pet" {
-                                        let b = &face_data.bbox;
-                                        let _ = t_sqlite::Face::delete_overlapping_unassigned_face_false_positives_with_conn(
-                                            &db_conn,
-                                            file_id,
-                                            (b.x, b.y, b.width, b.height),
-                                        );
-                                    }
-                                }
-                                Err(e) => eprintln!("Failed to store face: {}", e),
-                            }
-                        }
+                    match store_detections(&db_conn, file_id, &faces, already_had_faces) {
+                        Ok(added) => total_faces += added,
+                        Err(e) => eprintln!("Failed to store detections for file {}: {}", file_id, e),
                     }
                 }
                 Err(e) => {
@@ -1629,9 +1596,72 @@ pub fn run_face_indexing(
     Ok(())
 }
 
+// The first write checks the parent and holds the SQLite writer lock until
+// commit. Removal during inference is harmless, and failed inserts roll back
+// the scan flag so the next pass can retry the whole photo.
+fn store_detections(
+    conn: &rusqlite::Connection,
+    file_id: i64,
+    faces: &[Detection],
+    already_had_faces: bool,
+) -> Result<usize, String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let status = if already_had_faces || !faces.is_empty() { 1 } else { 2 };
+    if !t_sqlite::Face::mark_scanned_with_conn(&tx, file_id, status)? {
+        return Ok(0);
+    }
+    for face in faces {
+        let b = &face.bbox;
+        let bbox = serde_json::json!({
+            "x": b.x, "y": b.y, "width": b.width, "height": b.height,
+            "confidence": b.confidence,
+        }).to_string();
+        t_sqlite::Face::add_with_conn(
+            &tx, file_id, &bbox, &face.embedding, face.low_quality, face.kind, face.species,
+        )?;
+        if face.kind == "pet" {
+            t_sqlite::Face::delete_overlapping_unassigned_face_false_positives_with_conn(
+                &tx, file_id, (b.x, b.y, b.width, b.height),
+            )?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(faces.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removed_and_reimported_photo_rejects_stale_detections() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE afiles(id INTEGER PRIMARY KEY, has_faces INTEGER DEFAULT 0);
+             CREATE TABLE faces(file_id INTEGER REFERENCES afiles(id) ON DELETE CASCADE,
+                bbox TEXT, embedding BLOB, created_at INTEGER, low_quality INTEGER,
+                kind TEXT CHECK(kind = 'face'), species TEXT);
+             INSERT INTO afiles(id) VALUES(1);
+             DELETE FROM afiles;
+             INSERT INTO afiles(id) VALUES(2);"
+        ).unwrap();
+        let face = Detection {
+            bbox: face_with(100.0, 0.99, 50.0), embedding: vec![0.1],
+            low_quality: false, kind: "face", species: None,
+        };
+        let state = || db.query_row(
+            "SELECT has_faces, (SELECT count(*) FROM faces) FROM afiles WHERE id = 2",
+            [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        ).unwrap();
+        assert_eq!(store_detections(&db, 1, &[face.clone()], false).unwrap(), 0);
+        assert_eq!(state(), (0, 0));
+        let invalid = Detection { kind: "invalid", ..face.clone() };
+        assert!(store_detections(&db, 2, &[face.clone(), invalid], false).is_err());
+        assert_eq!(state(), (0, 0));
+        assert_eq!(store_detections(&db, 2, &[face], false).unwrap(), 1);
+        assert_eq!(state(), (1, 1));
+    }
 
     fn face_with(width: f32, confidence: f32, nose_x: f32) -> FaceBox {
         // Eyes 40px apart at y=50; nose_x is relative to the eye midpoint (x=50).
