@@ -1,4 +1,14 @@
 {
+  "grid_load": {
+    "retry": "Reload photos"
+  },
+  "core_models": {
+    "search": "Image search models",
+    "faces": "Face recognition models",
+    "downloading": "Downloading {file}",
+    "failed": "Couldn’t prepare the models.",
+    "retry": "Retry"
+  },
   "sidebar": {
     "home": "Home",
     "library": "Library",
@@ -788,6 +798,7 @@
       "scan": "Scan folder",
       "reorder": "Reorder",
       "pause_scan": "Pause scanning",
+      "resume_scan": "Resume scanning",
       "include_in_search": "Include in search",
       "exclude_from_search": "Exclude from search",
       "remove": "Remove",

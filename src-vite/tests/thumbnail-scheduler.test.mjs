@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import ts from 'typescript';
-import { createThumbnailScheduler } from '../src/common/thumbnailScheduler.js';
+import { createThumbnailReadyQueue, createThumbnailScheduler } from '../src/common/thumbnailScheduler.js';
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function backend() {
@@ -409,9 +409,9 @@ test('explicit RAW policy changes request one replacement independently of viewp
 });
 
 test('thumbnail-only repair clears frontend caches without fetching file info or reloading the original', async () => {
-  const anchor = source.indexOf("unlistenThumbnailReady = await listen('thumbnail_ready'");
+  const anchor = source.indexOf('const applyThumbnailReady =');
   const start = source.indexOf('async (event:', anchor);
-  const end = source.indexOf('\n  });', start);
+  const end = source.indexOf('\n  };', start);
   assert.ok(anchor >= 0 && start > anchor && end > start);
   const callback = ts.transpile(`const handler = ${source.slice(start, end + 4)}; return handler;`,
     { target: ts.ScriptTarget.ES2022 });
@@ -421,7 +421,7 @@ test('thumbnail-only repair clears frontend caches without fetching file info or
   const revision = { value: 3 };
   const deps = {
     libConfig: { _libraryId: 'library' }, config: { settings: { thumbnailSize: 512 } },
-    fileList: { value: [file] }, selectedItemIndex: { value: 0 },
+    fileList: { value: [file, null] }, selectedItemIndex: { value: 0 },
     totalFileSize: { value: 12 }, fileInfoRevision: revision,
     clearCachedThumbnailDataUrl: (...args) => cleared.push(args),
     getFileListThumb: (...args) => loaded.push(args),
@@ -429,6 +429,11 @@ test('thumbnail-only repair clears frontend caches without fetching file info or
     nextTick: () => { throw new Error('Thumbnail repair must not reload the original'); },
   };
   const handler = new Function(...Object.keys(deps), callback)(...Object.values(deps));
+  file.thumbnail = '';
+  await handler({ payload: { library_id: 'library', file_ids: [1], invalidate: false } });
+  assert.equal(loaded.length, 1, 'a ready photo must load while other rows are still null');
+  loaded.length = 0;
+  file.thumbnail = 'corrupt';
   await handler({ payload: { library_id: 'library', file_ids: [1], invalidate: true, metadata_changed: false } });
   assert.deepEqual(cleared, [[1, 512]]);
   assert.equal(loaded.length, 1);
@@ -490,4 +495,19 @@ test('RAW policy changes cover later albums and libraries once per file, includi
   grid.finish(grid.io.calls.length - 1);
   await pending;
   grid.dispose();
+});
+
+test('scan previews flush in batches without mixing repairs or stale libraries', async () => {
+  let library = 'one';
+  const events = [];
+  const queue = createThumbnailReadyQueue(({ payload }) => events.push(payload), () => library);
+  for (let id = 1; id <= 500; id++) queue.push({ payload: { file_ids: [id], invalidate: false } });
+  queue.push({ payload: { file_ids: [2], invalidate: true } });
+  await new Promise(resolve => setTimeout(resolve, 80));
+  assert.deepEqual(events.map(event => event.file_ids.length), [500, 1]);
+  queue.push({ payload: { file_ids: [3] } });
+  library = 'two';
+  await new Promise(resolve => setTimeout(resolve, 80));
+  assert.equal(events.length, 2);
+  queue.dispose();
 });

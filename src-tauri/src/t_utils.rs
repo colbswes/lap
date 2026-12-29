@@ -2544,7 +2544,7 @@ fn album_removal_pending(album_id: i64) -> bool {
     REMOVING_ALBUMS.lock().unwrap().contains_key(&album_id)
 }
 
-fn album_scan_active(album_id: i64) -> bool {
+pub(crate) fn album_scan_active(album_id: i64) -> bool {
     ACTIVE_ALBUM_SCANS.lock().unwrap().contains(&album_id)
 }
 
@@ -3461,6 +3461,20 @@ mod folder_refresh_tests {
     }
 
     #[test]
+    fn unreadable_photos_keep_their_catalog_rows_without_protecting_missing_siblings() {
+        let root = Fixture(std::env::temp_dir().join(format!("lap-rescan-{}", uuid::Uuid::new_v4())));
+        fs::create_dir(&root.0).unwrap();
+        TEST_DB_PATH.with(|path| path.replace(Some(root.0.join("catalog.db").to_str().unwrap().to_string())));
+        let conn = open_conn().unwrap();
+        conn.execute_batch("CREATE TABLE afolders (id INTEGER, album_id INTEGER, path TEXT);
+            CREATE TABLE afiles (folder_id INTEGER, name TEXT, last_scan_time INTEGER);
+            INSERT INTO afolders VALUES (1, 42, '/photos'), (2, 43, '/other');
+            INSERT INTO afiles VALUES (1, 'broken.jpg', 10), (1, 'missing.jpg', 10), (2, 'broken.jpg', 10);").unwrap();
+        assert_eq!(AFile::mark_unreadable_seen(42, "/photos/broken.jpg", 20).unwrap(), 1);
+        assert_eq!(conn.query_row("SELECT count(*) FROM afiles WHERE last_scan_time < 20", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
+
+    #[test]
     fn excluded_replacement_reports_a_change_only_when_dimensions_change() {
         let root = Fixture(std::env::temp_dir().join(format!("lap-folder-exclusion-{}", uuid::Uuid::new_v4())));
         fs::create_dir(&root.0).unwrap();
@@ -3485,8 +3499,13 @@ mod folder_refresh_tests {
 }
 
 fn schedule_synced_file_processing(app_handle: tauri::AppHandle, task: SyncedFileTask) {
+    // Thousands of files can arrive together after startup sync. Queue before
+    // spawn_blocking so jobs waiting for the same album lock cannot exhaust it.
+    static SYNC_WORKERS: Semaphore = Semaphore::const_new(4);
+    let generation = FOLDER_SYNC_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
     tauri::async_runtime::spawn(async move {
-        if album_removal_pending(task.album_id) {
+        let Ok(_permit) = SYNC_WORKERS.acquire().await else { return; };
+        if !sync_generation_valid(generation) || album_removal_pending(task.album_id) {
             return;
         }
         let file_path_for_thumb = task.file_path.clone();
@@ -3538,6 +3557,13 @@ fn schedule_synced_file_processing(app_handle: tauri::AppHandle, task: SyncedFil
             return;
         }
 
+        // Wait for the shared download before taking the album sync lock.
+        let library = crate::t_config::current_library_id().ok();
+        if crate::t_core_models::prepare_search(&app_handle).await.is_err()
+            || library != crate::t_config::current_library_id().ok()
+        {
+            return;
+        }
         let app_handle_for_embedding = app_handle.clone();
         let file_path = task.file_path.clone();
         let album_id = task.album_id;
@@ -4554,6 +4580,11 @@ async fn process_thumbnail_task(
         return Ok(true);
     }
 
+    if crate::t_core_models::prepare_search(&app_handle).await.is_err()
+        || crate::t_config::current_library_id()? != task.library_id
+    {
+        return Ok(false);
+    }
     let _embedding_permit = budget
         .embedding
         .acquire()
@@ -4670,24 +4701,15 @@ pub async fn index_album_worker(
     let total_files = image_count + video_count;
     let search_total = if allow_ai_scan { image_count } else { 0 };
 
-    // Resume only when totals match and previous indexed is a valid in-progress value.
-    // This avoids breaking normal re-scan behavior after a completed run.
-    let resume_from = if previous_total == total_files
-        && previous_indexed > 0
-        && previous_indexed < total_files
-    {
-        previous_indexed
-    } else {
-        0
-    };
-
+    // Completion order is not traversal order. Revisit every path so cached
+    // rows get this scan's timestamp before the unseen-file sweep.
     // 3. Emit start progress
     let tracker = Arc::new(Mutex::new(ProgressTracker::new(
         app_handle,
         album_id,
         total_files,
         search_total,
-        resume_from,
+        0,
         scan_total,
         scan_total_size,
     )));
@@ -4699,7 +4721,7 @@ pub async fn index_album_worker(
     // 4. Traverse and index
     let mut is_cancelled = false;
     let mut traversal_failed = false;
-    let mut traversed_count = 0u64;
+    let mut sweep_safe = true;
     // WalkDir already visits every directory during indexing.  Record the
     // direct-parent relationship here so the sidebar never needs to rescan an
     // unchanged directory just to decide whether to show its expand arrow.
@@ -4770,12 +4792,6 @@ pub async fn index_album_worker(
             let path_str = entry.path().to_string_lossy().to_string();
             if let Some(ftype) = get_file_type(&path_str) {
                 if !album.allows_file_type(ftype) || skip_excluded_image(&album, &path_str, ftype)?.is_some() { continue; }
-                // Resume mode: skip already-indexed prefix files.
-                if traversed_count < resume_from {
-                    traversed_count += 1;
-                    continue;
-                }
-
                 // Persist current file pointer for post-crash diagnosis.
                 write_index_trace(album_id, &path_str);
 
@@ -4784,6 +4800,10 @@ pub async fn index_album_worker(
                         "Skipping suspected problematic file during recovered indexing: {}",
                         path_str
                     );
+                    if let Err(error) = AFile::mark_unreadable_seen(album_id, &path_str, current_scan_time) {
+                        sweep_safe = false;
+                        eprintln!("Failed to preserve catalog entry for {path_str}: {error}");
+                    }
                     let file_size = std::fs::metadata(&path_str).map(|m| m.len()).unwrap_or(0);
                     with_progress_tracker(&tracker, |tracker| {
                         tracker.modify(|snapshot| {
@@ -4794,7 +4814,6 @@ pub async fn index_album_worker(
                         });
                         tracker.maybe_emit();
                     });
-                    traversed_count += 1;
                     continue;
                 }
 
@@ -4828,7 +4847,6 @@ pub async fn index_album_worker(
                             });
                             tracker.maybe_emit();
                         });
-                        traversed_count += 1;
                         continue;
                     }
                     if let Some(task) = outcome.task {
@@ -4856,11 +4874,15 @@ pub async fn index_album_worker(
                         with_progress_tracker(&tracker, |tracker| tracker.snapshot.processed);
                     let discovered_now =
                         with_progress_tracker(&tracker, |tracker| tracker.snapshot.discovered);
-                    if discovered_now % 50 == 0 || processed_now % 50 == 0 {
+                    if discovered_now % 50 == 0 {
                         let current_total = with_progress_tracker(&tracker, |tracker| tracker.snapshot.total);
                         let _ = Album::update_progress(album_id, processed_now, current_total);
                     }
                 } else {
+                    if let Err(error) = AFile::mark_unreadable_seen(album_id, &path_str, current_scan_time) {
+                        sweep_safe = false;
+                        eprintln!("Failed to preserve catalog entry for {path_str}: {error}");
+                    }
                     let file_size = std::fs::metadata(&path_str).map(|m| m.len()).unwrap_or(0);
                     with_progress_tracker(&tracker, |tracker| {
                         tracker.modify(|snapshot| {
@@ -4873,7 +4895,6 @@ pub async fn index_album_worker(
                     });
                 }
 
-                traversed_count += 1;
             } else if !is_ignored_scan_sidecar(entry.path()) {
                 let file_size = entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
                 with_progress_tracker(&tracker, |tracker| {
@@ -4889,6 +4910,10 @@ pub async fn index_album_worker(
     }
 
     while let Some(result) = thumbnail_join_set.join_next().await {
+        if !is_cancelled && cancellation_token.lock().map(|flags| flags.get(&album_id) == Some(&true)).unwrap_or(true) {
+            is_cancelled = true;
+            thumbnail_join_set.abort_all();
+        }
         match result {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
@@ -4931,7 +4956,11 @@ pub async fn index_album_worker(
         }
 
         println!("Cleaning up removed files from DB for album {}", album_id);
-        let deleted_count = AFile::delete_unseen_in_album(album_id, current_scan_time).unwrap_or(0);
+        let deleted_count = if sweep_safe {
+            AFile::delete_unseen_in_album(album_id, current_scan_time).unwrap_or(0)
+        } else {
+            0
+        };
         if deleted_count > 0 {
             println!("Deleted {} stale records from DB.", deleted_count);
         }
@@ -4977,10 +5006,7 @@ pub async fn index_album_worker(
         let _ = Album::recount_album(album_id);
     }
 
-    // After a clean completed scan, align indexed with total so the next
-    // scan does not incorrectly resume from a progress-milestone value
-    // (update_progress writes indexed every 50 files during the scan,
-    // and recount_album clamps without distinguishing complete vs partial).
+    // Completed scans should not display as paused after a recount.
     if scan_complete {
         if let Ok(album) = Album::get_album_by_id(album_id) {
             let total = album.total.unwrap_or(0) as u64;

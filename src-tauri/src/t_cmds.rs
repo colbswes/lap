@@ -553,7 +553,14 @@ pub fn get_current_library_state() -> Result<LibraryState, String> {
 
 /// get all albums
 #[tauri::command]
-pub fn get_all_albums(refresh_accessibility: bool) -> Result<Vec<Album>, String> {
+pub async fn get_all_albums(refresh_accessibility: bool) -> Result<Vec<Album>, String> {
+    let library_id = t_config::current_library_id()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        with_current_library(&library_id, || get_all_albums_blocking(refresh_accessibility))
+    }).await.map_err(|e| e.to_string())?
+}
+
+fn get_all_albums_blocking(refresh_accessibility: bool) -> Result<Vec<Album>, String> {
     // Best-effort: repair stale covers so the album list never renders a
     // broken thumbnail.
     let albums = Album::get_all_albums()
@@ -601,7 +608,14 @@ pub fn generate_directory_thumbnails(
 
 /// get one album
 #[tauri::command]
-pub fn get_album(album_id: i64) -> Result<Album, String> {
+pub async fn get_album(album_id: i64) -> Result<Album, String> {
+    let library_id = t_config::current_library_id()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        with_current_library(&library_id, || get_album_blocking(album_id))
+    }).await.map_err(|e| e.to_string())?
+}
+
+fn get_album_blocking(album_id: i64) -> Result<Album, String> {
     let mut album = Album::get_album_by_id(album_id)
         .map_err(|e| format!("Error while getting one album: {}", e))?;
     t_utils::apply_album_accessibility(&mut album);
@@ -755,20 +769,25 @@ pub fn index_album(
     state.0.lock().unwrap().insert(album_id, false);
     let cancellation_token = state.0.clone();
 
-    tauri::async_runtime::spawn(async move {
-        if let Err(e) = t_utils::index_album_worker(
+    // Traversal and metadata reads are synchronous. Keep the async workers free
+    // for catalog requests, cancellation, and thumbnail events while scanning.
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(e) = tauri::async_runtime::block_on(t_utils::index_album_worker(
             &app_handle,
             cancellation_token,
-            library_id,
+            library_id.clone(),
             album_id,
             thumbnail_size,
             raw_display_options,
             skip_file_path,
             group_raw_jpeg_pairs,
-        )
-        .await
-        {
+        )) {
             eprintln!("Error indexing album {}: {}", album_id, e);
+            if !t_utils::album_scan_active(album_id) {
+                let _ = app_handle.emit("index_finished", serde_json::json!({
+                    "library_id": library_id, "album_id": album_id, "error": e
+                }));
+            }
         }
     });
     Ok(())
@@ -830,7 +849,14 @@ fn find_renamed_sibling_folder(
 
 // click to select a sub-folder under an album
 #[tauri::command]
-pub fn select_folder(
+pub async fn select_folder(app_handle: tauri::AppHandle, album_id: i64, folder_path: String) -> Result<AFolder, String> {
+    let library_id = t_config::current_library_id()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        with_current_library(&library_id, || select_folder_blocking(app_handle, album_id, &folder_path))
+    }).await.map_err(|e| e.to_string())?
+}
+
+fn select_folder_blocking(
     app_handle: tauri::AppHandle,
     album_id: i64,
     folder_path: &str,
@@ -866,7 +892,14 @@ pub fn select_folder(
 
 /// fetch folder and build a FileNode
 #[tauri::command]
-pub fn fetch_folder(
+pub async fn fetch_folder(path: String, is_recursive: bool, sort: i64) -> Result<t_utils::FileNode, String> {
+    let library_id = t_config::current_library_id()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        with_current_library(&library_id, || fetch_folder_blocking(&path, is_recursive, sort))
+    }).await.map_err(|e| e.to_string())?
+}
+
+fn fetch_folder_blocking(
     path: &str,
     is_recursive: bool,
     sort: i64,
@@ -2085,8 +2118,9 @@ pub async fn refresh_album_folders(
 }
 
 #[tauri::command]
-pub fn is_directory_accessible(path: &str) -> bool {
-    t_utils::directory_accessible(path)
+pub async fn is_directory_accessible(path: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || t_utils::directory_accessible(&path))
+        .await.map_err(|e| e.to_string())
 }
 
 /// get the thumbnail count of the folder
@@ -5497,6 +5531,9 @@ pub async fn assign_face_to_person(
         (None, Some(k)) => t_sqlite::PersonKind::parse(Some(k)),
         (None, None) => current_kind,
     };
+    if target_kind != current_kind && target_kind == t_sqlite::PersonKind::Pet {
+        let _ = crate::t_core_models::ensure_faces(&app_handle).await;
+    }
     let name = name.as_deref().map(str::trim).filter(|n| !n.is_empty());
     // Existing target (picked, or an existing person/pet with the typed name), if any.
     let existing_target = match (person_id, name) {
@@ -5607,6 +5644,7 @@ pub async fn import_apple_pets(
     state: State<'_, t_face::FaceState>,
 ) -> Result<crate::t_apple_photos::AppleIdentityImport, String> {
     let face_state = (*state).clone();
+    crate::t_core_models::ensure_faces(&app_handle).await?;
     tauri::async_runtime::spawn_blocking(move || {
         crate::t_apple_photos::import_apple_identities(&app_handle, &face_state)
     })
@@ -5688,6 +5726,9 @@ pub async fn add_manual_face(
     kind: Option<String>,
 ) -> Result<AssignFaceResult, String> {
     let face_state = (*face_state).clone();
+    if bbox.is_some() {
+        let _ = crate::t_core_models::ensure_faces(&app_handle).await;
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let mut conn = t_sqlite::open_conn()?;
         let (file_path, width, height, file_type, rotate) =
@@ -5866,6 +5907,7 @@ pub async fn scan_file_faces(
     file_id: i64,
 ) -> Result<ScanFileFacesResult, String> {
     let face_state = (*face_state).clone();
+    crate::t_core_models::ensure_faces(&app_handle).await?;
     tauri::async_runtime::spawn_blocking(move || {
         let conn = t_sqlite::open_conn()?;
         let (file_path, width, height, file_type, rotate) =

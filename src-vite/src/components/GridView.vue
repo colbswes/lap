@@ -102,7 +102,10 @@
         <Transition name="fade" appear>
           <div v-if="showDelayedLoading" class="flex flex-col items-center gap-2">
             <span class="loading loading-dots loading-lg text-primary"></span>
-            <span>{{ $t('tooltip.loading') }}</span>
+            <span>{{ scanProgress || $t('tooltip.loading') }}</span>
+            <button v-if="showRetry" class="btn btn-sm text-base-content" @click.stop="retryGrid">
+              {{ $t('grid_load.retry') }}
+            </button>
           </div>
         </Transition>
         <div v-if="contentReady" class="flex flex-col items-center gap-2">
@@ -151,6 +154,7 @@ const props = withDefaults(defineProps<{
   sortType?: number;
   selectMode?: boolean;
   contentReady?: boolean;
+  scanProgress?: string;
   emptyMessage?: string;
   emptyHint?: string;
   layoutVersion?: number;
@@ -186,6 +190,7 @@ const props = withDefaults(defineProps<{
 });
 
 const emit = defineEmits([
+  'retry-grid',
   'item-clicked',
   'item-dblclicked',
   'item-select-toggled',
@@ -514,6 +519,19 @@ const filmStripItemSize = computed(() => {
 
 let resizeObserver: ResizeObserver | null = null;
 const showDelayedLoading = ref(false);
+const showRetry = ref(false);
+let retryTimer: ReturnType<typeof setTimeout> | undefined;
+
+function armGridRetry() {
+  clearTimeout(retryTimer);
+  showRetry.value = false;
+  if (!props.contentReady) retryTimer = setTimeout(() => { showRetry.value = true; }, 10000);
+}
+
+function retryGrid() {
+  armGridRetry();
+  emit('retry-grid');
+}
 let loadingDelayTimer: ReturnType<typeof setTimeout> | null = null;
 
 function updateColumnCount() {
@@ -568,6 +586,7 @@ watch(() => props.layoutVersion, () => {
 watch(
   () => props.contentReady,
   (ready) => {
+    armGridRetry();
     if (loadingDelayTimer) {
       clearTimeout(loadingDelayTimer);
       loadingDelayTimer = null;
@@ -621,6 +640,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  clearTimeout(retryTimer);
   window.removeEventListener('keydown', onKeyDown);
   clearPointerDragListeners();
   pendingPointerDrag = null;

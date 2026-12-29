@@ -420,6 +420,7 @@ async fn run(app: &AppHandle, state: &VideoScanState) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || t_startup::ensure_ai(&app_for_models, None))
         .await
         .map_err(|e| e.to_string())??;
+    crate::t_core_models::ensure_faces(app).await?;
     let face_state = app.state::<t_face::FaceState>().inner().clone();
     {
         let mut engine = face_state.0.lock().unwrap();

@@ -307,7 +307,7 @@ import { ref, watch, onMounted, onUnmounted, computed, nextTick } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { countFolder, getAlbum, getAllAlbums, listAlbumSubfolders, listenIndexProgress, listenIndexFinished } from '@/common/api';
 import { useToast } from '@/common/toast';
-import { formatFileSize, formatTimestamp, openFolderDialog, getFolderName, isWithinRootPath } from '@/common/utils';
+import { formatFileSize, formatTimestamp, openAlbumFolderDialog, getFolderName, isWithinRootPath } from '@/common/utils';
 import { useUIStore } from '@/stores/uiStore';
 import { useLibraryStore } from '@/stores/libraryStore';
 import { getAlbumScanState } from '@/common/scanStatus';
@@ -626,7 +626,7 @@ onUnmounted(() => {
 });
 
 const clickSelectFolder = async () => {
-  const folderPath = await openFolderDialog();
+  const folderPath = await openAlbumFolderDialog();
   if (folderPath) {
     selectedFolder.value = folderPath;
     // Auto focus name input after folder selected

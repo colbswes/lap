@@ -435,6 +435,9 @@ fn scan_faces(app: &AppHandle, cluster_epsilon: Option<f32>) -> Result<bool, Str
         return Ok(false);
     }
     let library_id = current_library();
+    // A download failure must not mark unprocessed photos as failed scan attempts.
+    tauri::async_runtime::block_on(crate::t_core_models::ensure_faces(app))?;
+    if current_library() != library_id { return Ok(false); }
     let cancel_token = app.state::<t_face::FaceIndexCancellation>().inner().clone();
     t_face::run_face_indexing(
         app.clone(),
@@ -466,6 +469,9 @@ fn scan_videos(app: &AppHandle) -> Result<bool, String> {
         return Ok(false);
     }
     let library_id = current_library();
+    t_startup::ensure_ai(app, None)?;
+    tauri::async_runtime::block_on(crate::t_core_models::ensure_faces(app))?;
+    if current_library() != library_id { return Ok(false); }
     t_video_scan::start(app.clone(), state.clone())?;
     while t_video_scan::status(&state).0 {
         std::thread::sleep(Duration::from_secs(1));

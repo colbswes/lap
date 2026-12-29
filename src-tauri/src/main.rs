@@ -15,6 +15,7 @@ use tauri_plugin_aptabase::EventTracker;
 
 mod metadata;
 mod t_ai;
+mod t_core_models;
 mod t_artists;
 mod t_ai_png;
 mod t_apple_photos;
@@ -95,6 +96,7 @@ async fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .manage(startup)
+        .manage(t_core_models::Downloads::default())
         .manage(t_video::VideoManager::default())
         .manage(t_ai::AiState(std::sync::Mutex::new(t_ai::AiEngine::new())))
         .manage(t_face::FaceState(std::sync::Arc::new(
@@ -223,6 +225,8 @@ async fn main() {
             t_phone_import::regenerate_phone_import_token,
             t_startup::record_startup_stage,
             t_startup::finish_startup,
+            t_core_models::core_model_status,
+            t_core_models::retry_core_models,
             t_startup::get_ai_initialization_status,
             t_drag::start_file_drag,
             t_drag::cancel_file_drag,

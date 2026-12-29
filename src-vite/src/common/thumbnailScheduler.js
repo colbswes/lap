@@ -97,3 +97,35 @@ export function createThumbnailScheduler({ loadBatch, priority, concurrency = 4,
     },
   };
 }
+
+// Scan events can arrive faster than the grid can paint. Keep replacements and
+// metadata refreshes separate from first previews, and never mix libraries.
+export function createThumbnailReadyQueue(apply, currentLibrary) {
+  const batches = new Map();
+  let timer;
+  function flush() {
+    timer = undefined;
+    for (const { payload, ids } of batches.values()) {
+      if (payload.library_id === currentLibrary()) {
+        void apply({ payload: { ...payload, file_ids: [...ids] } });
+      }
+    }
+    batches.clear();
+  }
+  return {
+    push({ payload }) {
+      if (!Array.isArray(payload?.file_ids) || !payload.file_ids.length) return;
+      const library = payload.library_id || currentLibrary();
+      if (library !== currentLibrary()) return;
+      const key = JSON.stringify([library, payload.invalidate ?? true, payload.metadata_changed ?? true]);
+      if (!batches.has(key)) batches.set(key, { payload: { ...payload, library_id: library }, ids: new Set() });
+      const batch = batches.get(key);
+      for (const id of payload.file_ids) batch.ids.add(id);
+      timer ??= setTimeout(flush, 50);
+    },
+    dispose() {
+      clearTimeout(timer);
+      batches.clear();
+    },
+  };
+}

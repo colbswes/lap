@@ -757,6 +757,18 @@ export const isValidFileName = (name: string) => {
   return !invalidChars.test(name);
 };
 
+let albumFolderDialogOpen = false;
+
+export async function openAlbumFolderDialog(title?: string) {
+  if (albumFolderDialogOpen) return null;
+  albumFolderDialogOpen = true;
+  try {
+    return await openFolderDialog(title);
+  } finally {
+    albumFolderDialogOpen = false;
+  }
+}
+
 // Function to select a folder
 export async function openFolderDialog(title?: string) {
   const selected = await openDialog({

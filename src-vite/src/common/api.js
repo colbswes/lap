@@ -518,16 +518,7 @@ export async function editAlbum(albumId, newName, newDescription, filters) {
 
 // remove an album
 export async function removeAlbum(albumId) {
-  try {
-    const removedAlbum = await invoke('remove_album', { id: albumId });
-    console.log('remove_album', removedAlbum);
-    if (removedAlbum) {
-      return removedAlbum;
-    }
-  } catch (error) {
-    console.log('Failed to remove album:', error);
-  }
-  return null;
+  return invoke('remove_album', { id: albumId });
 }
 
 // open an external URL or deep link

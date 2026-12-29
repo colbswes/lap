@@ -64,6 +64,7 @@ fn initialize_models<T>(
 // early searches/indexing and prevents duplicate model loads.
 pub fn ensure_ai(app: &AppHandle, model: Option<i64>) -> Result<(), String> {
     let state = app.state::<StartupState>();
+    crate::t_core_models::ensure_search(app)?;
     let ai = app.state::<t_ai::AiState>();
     initialize_models(
         &ai.0,
@@ -117,6 +118,7 @@ pub fn finish_startup(app: AppHandle, model: i64) {
         return;
     }
     let library_id = crate::t_config::current_library_id().ok();
+    let background_app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         // A missing optional multilingual pack should not prevent vision indexing.
         let model = if model == 1 && !t_ai::AiEngine::is_multilingual_model_available(&app) {
@@ -128,6 +130,9 @@ pub fn finish_startup(app: AppHandle, model: i64) {
             eprintln!("Failed to start AI Engine: {}", error);
             report_ai_dependency_error();
         }
+    });
+    tauri::async_runtime::spawn_blocking(move || {
+        let app = background_app;
         if let Some(library_id) = library_id {
             let _ = crate::t_cmds::with_current_library(&library_id, || {
                 if t_sqlite::is_database_corrupted() {

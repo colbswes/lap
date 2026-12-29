@@ -6315,6 +6315,16 @@ impl AFile {
             params![width, height, name.as_ref(), album_id, parent.as_ref()]).map_err(|e| e.to_string())
     }
 
+    /// The directory entry exists even if this scan cannot decode its metadata.
+    pub fn mark_unreadable_seen(album_id: i64, path: &str, scan_time: i64) -> Result<usize, String> {
+        let parent = Path::new(path).parent().ok_or("Missing parent directory")?.to_string_lossy();
+        open_conn()?.execute(
+            "UPDATE afiles SET last_scan_time = ?1 WHERE name = ?2
+             AND folder_id IN (SELECT id FROM afolders WHERE album_id = ?3 AND path = ?4)",
+            params![scan_time, t_utils::get_file_name(path), album_id, parent.as_ref()],
+        ).map_err(|e| e.to_string())
+    }
+
     /// delete unseen files in an album (database only)
     pub fn delete_unseen_in_album(album_id: i64, current_scan_time: i64) -> Result<usize, String> {
         // A folder walk never sees Apple Photos-backed rows; removing them would

@@ -5,6 +5,7 @@
   <template v-if="isReady">
     <router-view />
     <ToastContainer />
+    <CoreModelDownloads v-if="isMainWindow" />
   </template>
 </template>
  
@@ -20,6 +21,7 @@ import { clearIndexRecoveryInfo } from '@/common/api';
 import { isMac, SCALE_VALUES } from '@/common/utils';
 import { useAppTheme } from '@/composables/useAppearance';
 import { matchesShortcut } from '@/common/shortcuts';
+import CoreModelDownloads from '@/components/CoreModelDownloads.vue';
 import ToastContainer from '@/components/ToastContainer.vue';
 import { selectAllInFocusedTextField } from '@/common/textSelectAll';
 

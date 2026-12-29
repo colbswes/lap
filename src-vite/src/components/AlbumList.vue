@@ -142,7 +142,7 @@
                 >
                   <IconUpdate class="w-6 h-6 animate-spin" />
                 </div>
-                <div v-else-if="isAlbumPaused(album.id) || (Number(album.indexed) > 0 && Number(album.indexed) < Number(album.total))"
+                <div v-else-if="getAlbumStatus(album) === 'paused' || (Number(album.indexed) > 0 && Number(album.indexed) < Number(album.total))"
                   class="w-full h-full flex items-center justify-center"
                   :class="album.is_accessible === false ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'"
                   :title="$t('toolbar.tooltip.scan_paused')"
@@ -211,7 +211,7 @@
                 >
                   <component :is="isAlbumHidden(album.id) ? IconHide : IconUnhide" class="w-4 h-4" />
                 </button>
-                <div v-if="isMainPane"
+                <div v-if="isMainPane" @click.stop @dblclick.stop
                   :class="[
                     selection.albumId.value === album.id && selection.selected.value ? '' : 'hidden group-hover:block'
                   ]"
@@ -231,7 +231,7 @@
               enter-to-class="max-h-96"
             >
               <div
-                v-if="(isFolderFiltering ? shouldShowFilteredFolderTree(album.id) : album.is_expanded) && getAlbumQueueIndex(album.id, libConfig.index.albumQueue as any[]) === -1"
+                v-if="(isFolderFiltering ? shouldShowFilteredFolderTree(album.id) : album.is_expanded) && !isAlbumQueued(album.id)"
                 class="ml-6 mr-2 my-1 p-1 rounded-box bg-base-300/30 border border-base-content/5 shadow-sm"
               >
                 <AlbumFolder
@@ -248,6 +248,7 @@
                   @folder-favorite-changed="refreshFolderSearchFolders"
                   @folder-path-changed="refreshFolderSearchFolders"
                   @root-renamed="handleRootRenamed"
+                  @remove-album="confirmAlbumRemoval(album)"
                 />
               </div>
             </transition>
@@ -351,11 +352,12 @@
     <MessageBox
       v-if="showRemoveAlbumMsgbox"
       :title="$t('msgbox.remove_album.title')"
-      :message="$t('msgbox.remove_album.content', { album: selectedAlbum?.name })"
+      :message="$t('msgbox.remove_album.content', { album: removalAlbum?.name })"
       :OkText="$t('msgbox.remove_album.ok')"
       :cancelText="$t('msgbox.cancel')"
       :warningOk="true"
-      @ok="clickRemoveAlbum"
+      :isLoading="removingAlbum"
+      @ok="removalAlbum && clickRemoveAlbum(removalAlbum.id)"
       @cancel="showRemoveAlbumMsgbox = false"
     />
   </div>
@@ -383,6 +385,7 @@ import {
   isMac,
   normalizePathForCompare,
   setThumbnailDataUrlInflight,
+  openAlbumFolderDialog,
   openFolderDialog,
   isWithinRootPath,
   isApplePhotosPath,
@@ -960,10 +963,15 @@ function handleAlbumContextMenu(album: Album, event: MouseEvent) {
 
 const getAlbumById = (id: number) =>
   albums.value.find(album => Number(album.id) === Number(id));
-const selectedAlbum = computed(() => getAlbumById(selection.albumId.value)) || {};
+const removalAlbum = ref<Album | null>(null);
+const removingAlbum = ref(false);
+function confirmAlbumRemoval(album: Album) {
+  removalAlbum.value = album;
+  showRemoveAlbumMsgbox.value = true;
+}
 const editingAlbum = computed(() => getAlbumById(editingAlbumId.value));
 const isAlbumQueued = (albumId: number) =>
-  getAlbumQueueIndex(albumId, libConfig.index.albumQueue as any[]) >= 0;
+  Number(libConfig.index.status) === 1 && getAlbumQueueIndex(albumId, libConfig.index.albumQueue as any[]) >= 0;
 const syncIndexStatus = () => {
   if ((libConfig.index.albumQueue as any[]).length > 0) {
     libConfig.index.status = 1;
@@ -1038,8 +1046,7 @@ const disconnectApplePhotos = async () => {
   if (!album) return;
   const confirmed = await ask(t('apple_photos.disconnect_confirm'), { title: t('apple_photos.disconnect'), kind: 'warning' });
   if (!confirmed) return;
-  selection.albumId.value = album.id;
-  await clickRemoveAlbum();
+  await clickRemoveAlbum(album.id);
   await refreshApplePhotosConnection();
 };
 
@@ -1049,7 +1056,7 @@ const syncApplePhotosNow = async () => {
   if (report) useToast().success(t('apple_photos.synced', report));
 };
 
-const getMoreMenuItems = async (album: any) => {
+const getMoreMenuItems = (album: any) => {
   const readsApplePhotos = isApplePhotosPath(album.path);
   if (readsApplePhotos) {
     // Apple Photos owns this folder: no disk scan or import, and removing it means disconnecting.
@@ -1066,7 +1073,7 @@ const getMoreMenuItems = async (album: any) => {
       { label: t('apple_photos.disconnect'), icon: IconRemove, action: () => { void disconnectApplePhotos(); } },
     ];
   }
-  const isAccessible = await refreshAlbumAccess(album);
+  const isAccessible = album.is_accessible !== false;
   const hidden = isAlbumHidden(Number(album.id));
   return [
     {
@@ -1092,7 +1099,7 @@ const getMoreMenuItems = async (album: any) => {
     {
       label: isAlbumQueued(album.id)
         ? localeMsg.value.menu.album.pause_scan
-        : localeMsg.value.menu.album.scan,
+        : getAlbumStatus(album) === 'paused' ? t('menu.album.resume_scan') : localeMsg.value.menu.album.scan,
       icon: isAlbumQueued(album.id) ? IconUpdateOff : IconUpdate,
       disabled: !isAccessible && !isAlbumQueued(album.id),
       action: () => toggleIndexAlbum(album.id)
@@ -1104,9 +1111,7 @@ const getMoreMenuItems = async (album: any) => {
     {
       label: localeMsg.value.menu.album.remove,
       icon: IconRemove,
-      action: () => {
-        showRemoveAlbumMsgbox.value = true;
-      }
+      action: () => confirmAlbumRemoval(album)
     },
   ];
 };
@@ -1382,8 +1387,9 @@ onBeforeUnmount(() => {
 
 /// Add a new album
 const clickNewAlbum = async () => {
-  const folderPath = await openFolderDialog(t('album.edit.select_folder'));
-  if (!folderPath || albumDropBusy.value) return;
+  if (showAlbumEdit.value || albumDropBusy.value) return;
+  const folderPath = await openAlbumFolderDialog(t('album.edit.select_folder'));
+  if (!folderPath || disposed || showAlbumEdit.value || albumDropBusy.value) return;
   newAlbumFolderPath.value = folderPath;
   editingAlbumId.value = 0;
   showAlbumEdit.value = true;
@@ -1555,14 +1561,25 @@ const clickCancelIndexAlbum = async (albumId: number) => {
 }
 
 /// Remove an album from the list
-const clickRemoveAlbum = async () => {
-  const albumId = selection.albumId.value;
+const clickRemoveAlbum = async (albumId: number) => {
+  if (removingAlbum.value) return;
+  removingAlbum.value = true;
+  try {
+    await removeConfirmedAlbum(albumId);
+  } catch (error) {
+    useToast().error(String(error));
+  } finally {
+    removingAlbum.value = false;
+  }
+};
+
+const removeConfirmedAlbum = async (albumId: number) => {
   const removedAlbumIndex = albums.value.findIndex(album => Number(album.id) === Number(albumId));
   if (albumId > 0 && isAlbumScanning(albumId)) {
     await clickCancelIndexAlbum(albumId);
   }
 
-  const removedAlbum = await removeAlbum(selection.albumId.value);
+  const removedAlbum = await removeAlbum(albumId);
   if(removedAlbum) {
     showRemoveAlbumMsgbox.value = false;
     await libConfig.removeHiddenAlbum(albumId);

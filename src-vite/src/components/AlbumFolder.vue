@@ -191,7 +191,7 @@ import { isMac, shortenFilename, isValidFileName, getFolderPath, getFullPath, no
 import {
   createFolder, renameFolder, fetchFolder, getAllAlbums, moveFolder, moveFolderOutsideLibrary,
   copyFolder, checkFileExists, revealPath, prepareFolderDelete, deleteFolder, deleteFolderPermanently, recountAlbum, selectFolder as selectFolderInDb,
-  isDirectoryAccessible, setFolderFavorite, setFolderSearchExcluded, hasImportableClipboard, refreshAlbumFolders,
+  isDirectoryAccessible, setFolderFavorite, setFolderSearchExcluded, refreshAlbumFolders,
 } from '@/common/api';
 import { DEFAULT_PLATFORM, getShortcutLabel } from '@/common/shortcuts';
 import { Album, Folder } from '@/common/types';
@@ -203,7 +203,7 @@ import TButton from '@/components/TButton.vue';
 import MoveTo from '@/components/MoveTo.vue';
 import MessageBox from '@/components/MessageBox.vue';
 import FileConflictDialog from '@/components/FileConflictDialog.vue';
-import { isFolderUnavailable, setFolderAccessibility } from '@/common/availability';
+import { isFolderUnavailable } from '@/common/availability';
 import { useToast } from '@/common/toast';
 import { ask, open as openDialog } from '@tauri-apps/plugin-dialog';
 
@@ -244,6 +244,7 @@ const props = withDefaults(defineProps<{
 });
 
 const emit = defineEmits<{
+  removeAlbum: [];
   rootRenamed: [payload: { albumId: number; newPath: string }];
   folderFavoriteChanged: [];
   folderPathChanged: [];
@@ -407,13 +408,12 @@ async function startDeleteFolder(folder: Folder) {
 }
 
 // more menuitems - function that takes the folder being right-clicked
-const getMenuItemsForFolder = async (folder: any) => {
+const getMenuItemsForFolder = (folder: any) => {
   const isRoot = folder.path === props.rootPath;
-  const canPaste = !props.unavailable && await hasImportableClipboard();
+  // Paste reads the clipboard on demand. Probing it here can block the GTK event loop.
   // Apple Photos folders are readable but never writable from Lap.
   const readOnly = isApplePhotosPath(folder.path);
-  const unavailable = props.unavailable || readOnly || !await isDirectoryAccessible(folder.path);
-  setFolderAccessibility(folder.path, readOnly || !unavailable);
+  const unavailable = props.unavailable || readOnly || isFolderUnavailable(folder.path);
   return [
     {
       label: folder?.is_favorite ? localeMsg.value.menu.meta.unfavorite : localeMsg.value.menu.meta.favorite,
@@ -453,7 +453,7 @@ const getMenuItemsForFolder = async (folder: any) => {
       label: t('menu.file.paste'),
       icon: IconClipboard,
       shortcut: getShortcutLabel('file.paste', DEFAULT_PLATFORM),
-      disabled: unavailable || !canPaste,
+      disabled: unavailable,
       action: () => {
         void tauriEmit('paste-clipboard-to-folder', {
           albumId: props.albumId,
@@ -517,7 +517,11 @@ const getMenuItemsForFolder = async (folder: any) => {
       label: "-",
       action: null
     },
-    {
+    isRoot && !readOnly ? {
+      label: localeMsg.value.menu.album.remove,
+      icon: IconTrash,
+      action: () => emit('removeAlbum'),
+    } : {
       label: folderDeleteLabel(config.settings.fileDeleteBehavior === 'permanent'),
       icon: IconTrash,
       disabled: unavailable || isRoot,

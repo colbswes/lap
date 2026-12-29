@@ -275,6 +275,8 @@
                 :sort-type="currentQueryParams.sortType"
                 :selectMode="selectMode"
                 :content-ready="contentReady"
+                :scan-progress="isIndexing ? statusBarScanText : ''"
+                @retry-grid="updateContent()"
                 :empty-message="emptyFilesMessage"
                 :empty-hint="emptyFilesHint"
                 :layout-version="layoutVersion"
@@ -830,7 +832,7 @@ import { getAlbum, getAllAlbums, recountAlbum, getQueryCountAndSum, getQueryTime
          dedupDelete, getQueryFilePosition, getFolderSearchExcluded,
          listCollections, getCollectionArtists, createCollection, addFilesToCollection, removeFilesFromCollection, getFileCollections, getCollectionCountAndSum, getCollectionFiles, getCollectionGroupedQueryRows, getCollectionGroupFileIds, getCollectionQueryFileIds, fetchFolder, isDirectoryAccessible, checkAlbumAccessibility, addTagToFile, saveXmpMetadata } from '@/common/api';
 import { config, libConfig } from '@/common/config';
-import { createThumbnailScheduler } from '@/common/thumbnailScheduler';
+import { createThumbnailReadyQueue, createThumbnailScheduler } from '@/common/thumbnailScheduler';
 import {
   gridSizeFromPosition,
   gridSizePositionFromGridSize,
@@ -5897,7 +5899,7 @@ const cancelIndexRecovery = () => {
   showIndexRecoveryMsgbox.value = false;
   libConfig.index.status = 2;
 };
-const activeScanningAlbumId = computed(() => Number(libConfig.index.albumQueue[0] || 0));
+const activeScanningAlbumId = computed(() => isScanStreamingMode.value ? Number(libConfig.index.albumQueue[0] || 0) : 0);
 const suppressNextIndexingIdleRefresh = ref(false);
 const selectedAlbumIdForStatusBar = computed(() => Number(libConfig.album.id || 0));
 const selectedAlbumScanState = computed(() => getAlbumScanState({
@@ -6059,12 +6061,19 @@ function enterScanStreamingMode(albumId: number) {
   selectedItemIndex.value = -1;
   isLoading.value = false;
   hasLoadedInitialResult.value = true;
-  contentReady.value = true;
+  contentReady.value = false;
   currentQuerySource.value = 'query';
   currentSmartQueryParams.value = null;
   currentCollectionId.value = null;
   currentSearchFileIds.value = [];
   currentQueryParams.value = buildScanStreamQueryParams();
+  // On resume the catalog may already contain thousands of usable previews.
+  // Display them during the pre-count, before the first new progress event.
+  const requestId = currentContentRequestId;
+  void getQueryCountAndSum(currentQueryParams.value).then(result => {
+    if (requestId !== currentContentRequestId || !isScanStreamingMode.value || !result) return;
+    void pullScanStreamingDelta(albumId, Number(result[0]));
+  });
   timelineData.value = [];
   lastVisibleRange = { start: -1, end: -1 };
   visibleRangeSeqId++;
@@ -6097,6 +6106,7 @@ async function pullScanStreamingDelta(albumId: number, current: number) {
   }
 
   totalFileCount.value = fileList.value.length;
+  contentReady.value = true;
   const startIndex = lastVisibleRange.start >= 0 ? lastVisibleRange.start : 0;
   const endIndex =
     lastVisibleRange.end > startIndex
@@ -6230,7 +6240,7 @@ watch(
     if (
       sidebarIndex === SIDEBAR.ALBUM &&
       activePane !== 'collection' &&
-      Number(albumId) > 0 &&
+      isScanStreamingMode.value && selected && Number(albumId) > 0 &&
       Number(libConfig.index.albumQueue[0] || 0) === Number(albumId) &&
       Number(discovered || 0) >= 0
     ) {
@@ -6762,6 +6772,13 @@ onMounted( async() => {
   });
   unlistenIndexFinished = await listenIndexFinished(async (event: any) => {
     if (event.payload.library_id && event.payload.library_id !== libConfig._libraryId) return;
+    if (event.payload.error) {
+      if (Number(libConfig.index.albumQueue[0]) === Number(event.payload.album_id)) {
+        libConfig.index.status = 2;
+        toast.error(String(event.payload.error));
+      }
+      return;
+    }
     const metadataFailed = Number(event.payload.metadata_failed || 0);
     if (metadataFailed > 0) toast.warning(t('msgbox.file_refresh.metadata_failed', { count: metadataFailed.toLocaleString() }));
     const { album_id, phase, indexed, processed, search_ready, total, search_total, failed } = event.payload;
@@ -6818,7 +6835,7 @@ onMounted( async() => {
     refreshLibraryTotalCount();
   });
 
-  unlistenThumbnailReady = await listen('thumbnail_ready', async (event: any) => {
+  const applyThumbnailReady = async (event: any) => {
     const { file_ids, invalidate = true, library_id, metadata_changed = true } = event.payload || {};
     const eventLibrary = libConfig._libraryId;
     if (library_id && library_id !== eventLibrary) return;
@@ -6831,7 +6848,7 @@ onMounted( async() => {
     // A companion edit changes the grouped RAW display even though its own
     // modified_at timestamp and logical selection ID remain unchanged.
     for (const file of fileList.value) {
-      if (file.media_subtype === 'raw_jpeg_pair' && readyIds.has(Number(file.live_photo_video_id))) {
+      if (file?.media_subtype === 'raw_jpeg_pair' && readyIds.has(Number(file.live_photo_video_id))) {
         readyIds.add(Number(file.id));
       }
     }
@@ -6896,7 +6913,14 @@ onMounted( async() => {
     }
 
     getFileListThumb(loadedFiles, { bustCache: true });
-  });
+  };
+
+  const ready = createThumbnailReadyQueue(applyThumbnailReady, () => libConfig._libraryId);
+  const stopReady = await listen('thumbnail_ready', ready.push);
+  unlistenThumbnailReady = () => {
+    stopReady();
+    ready.dispose();
+  };
 
   // listen for external refresh requests (e.g. from folder context menu)
   unlistenRefreshContent = await listen<{ libraryId: string; albumId: number; folderPath: string; treeChanged: boolean }>('refresh-content', ({ payload }) => {
@@ -7064,7 +7088,7 @@ onMounted( async() => {
     const targetId = Number(albumId || 0);
     if (targetId <= 0 || !name) return;
     for (const file of fileList.value) {
-      if (Number(file.album_id) === targetId) {
+      if (Number(file?.album_id) === targetId) {
         file.album_name = name;
       }
     }
@@ -7174,7 +7198,7 @@ watch(
   () => {
     invalidateRawThumbnailPolicy();
     for (const file of fileList.value) {
-      if (Number(file.file_type) === 3) {
+      if (Number(file?.file_type) === 3) {
         clearCachedThumbnailDataUrl(file.id, config.settings.thumbnailSize);
         file.rawThumbnailStale = true;
       }
@@ -9040,6 +9064,7 @@ async function updateContent(force = false, preserveMultiSelection = selectMode.
   else if(newIndex === SIDEBAR.ALBUM) {
     if(libConfig.album.id === null) {
       contentTitle.value = "";
+      showEmptyContent(requestId);
     } else if(libConfig.album.id === 0) {   // all files
       contentTitle.value = localeMsg.value.library.all_files;
       getFileList({}, requestId);
@@ -9047,42 +9072,33 @@ async function updateContent(force = false, preserveMultiSelection = selectMode.
       getAlbum(libConfig.album.id).then(async album => {
         if (requestId !== currentContentRequestId) return;
         if(album) {
-          album.is_accessible = await checkAlbumAccessibility(album.id);
-          if (requestId !== currentContentRequestId) return;
-          if(libConfig.album.selected) {     
-            // album is selected, show all files including subfolders
+          // Read the catalog immediately. Probes and tree hydration can be slow or offline.
+          if (libConfig.album.selected) {
             contentTitle.value = album.name;
-            if (album.is_accessible === false) {
-              if (requestId !== currentContentRequestId) return;
-              isCurrentFolderMissing.value = true;
-            }
-            getFileList({ searchAllSubfolders: album.path }, requestId);
-          } else {                        
-            // folder is selected, show files in the folder
+            void getFileList({ searchAllSubfolders: album.path }, requestId);
+            const accessible = await checkAlbumAccessibility(album.id);
+            if (requestId === currentContentRequestId) isCurrentFolderMissing.value = !accessible;
+          } else {
             const folderPath = libConfig.album.folderPath || "";
             const folderId = Number(libConfig.album.folderId || 0);
-            const folderAccessible = album.is_accessible !== false && !!folderPath && (isApplePhotosPath(folderPath) || await isDirectoryAccessible(folderPath));
-            if (requestId !== currentContentRequestId) return;
-            setFolderAccessibility(folderPath, folderAccessible);
-            if (!folderAccessible) {
-              if (requestId !== currentContentRequestId) return;
-              isCurrentFolderMissing.value = true;
-              contentTitle.value = formatFolderBreadcrumb(folderPath, album.path);
-              getFileList(config.settings.showSubfolderFiles
-                ? { searchAllSubfolders: folderPath }
-                : { searchFolder: folderPath }, requestId);
-              return;
-            }
-            getFolderSearchExcluded(folderPath).then(excluded => {
-              if (requestId === currentContentRequestId) isCurrentFolderExcluded.value = !!excluded;
-            });
-            contentTitle.value = formatFolderBreadcrumb(folderPath, album.path);
-            const folderNode = await fetchFolder(folderPath, false, config.settings.folderSort);
-            if (requestId !== currentContentRequestId) return;
-            selectedFolderHasChildren.value = Boolean(folderNode?.children?.length);
             const folderQueryParams = () => config.settings.showSubfolderFiles
               ? { searchAllSubfolders: folderPath }
               : { searchFolder: folderPath };
+            contentTitle.value = formatFolderBreadcrumb(folderPath, album.path);
+            void getFileList(folderQueryParams(), requestId);
+            const accessible = await checkAlbumAccessibility(album.id);
+            if (requestId !== currentContentRequestId) return;
+            const folderAccessible = accessible && !!folderPath && (isApplePhotosPath(folderPath) || await isDirectoryAccessible(folderPath));
+            if (requestId !== currentContentRequestId) return;
+            setFolderAccessibility(folderPath, folderAccessible);
+            isCurrentFolderMissing.value = !folderAccessible;
+            if (!folderAccessible) return;
+            getFolderSearchExcluded(folderPath).then(excluded => {
+              if (requestId === currentContentRequestId) isCurrentFolderExcluded.value = !!excluded;
+            });
+            void fetchFolder(folderPath, false, config.settings.folderSort).then(folderNode => {
+              if (requestId === currentContentRequestId) selectedFolderHasChildren.value = Boolean(folderNode?.children?.length);
+            });
             const syncKey = `${album.id}:${folderId}:${folderPath}`;
             if (folderId > 0 && folderPath && lastSyncedAlbumFolder !== syncKey) {
               lastSyncedAlbumFolder = syncKey;
@@ -9127,10 +9143,10 @@ async function updateContent(force = false, preserveMultiSelection = selectMode.
                 console.error('folder sync failed:', error);
               });
             }
-            getFileList(folderQueryParams(), requestId);
           }
         } else {
           contentTitle.value = "";
+          showEmptyContent(requestId);
         }
       });
     }

@@ -139,8 +139,8 @@ impl FaceEngine {
             .resolve("models", tauri::path::BaseDirectory::Resource)
             .map_err(|e| format!("Failed to resolve resource path: {}", e))?;
 
-        let detection_model_path = resource_dir.join(t_common::DETECTION_MODEL);
-        let embedding_model_path = resource_dir.join(t_common::EMBEDDING_MODEL);
+        let detection_model_path = crate::t_core_models::path(app, t_common::DETECTION_MODEL)?;
+        let embedding_model_path = crate::t_core_models::path(app, t_common::EMBEDDING_MODEL)?;
 
         // Check if models exist
         if !detection_model_path.exists() {
@@ -1303,9 +1303,10 @@ pub fn run_face_indexing(
 
         // Load models if not already loaded
         {
+            let models = crate::t_core_models::ensure_faces(&app_handle).await;
             let mut engine = face_state.0.lock().unwrap();
             if !engine.is_loaded() {
-                if let Err(e) = engine.load_models(&app_handle) {
+                if let Err(e) = models.and_then(|_| engine.load_models(&app_handle)) {
                     eprintln!("Failed to load face models: {}", e);
                     let _ = app_handle.emit(
                         "face_index_finished",

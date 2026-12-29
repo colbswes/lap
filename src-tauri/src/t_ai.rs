@@ -196,8 +196,7 @@ impl AiEngine {
 
         println!("Loading AI Models...");
 
-        let resource_dir = Self::resource_model_dir(app)?;
-        let vision_model_path = resource_dir.join(t_common::AI_VISION_MODEL);
+        let vision_model_path = crate::t_core_models::path(app, t_common::AI_VISION_MODEL)?;
         // Load Vision Model
         if self.vision_model.is_none() {
             let vision_model = Self::load_session(&vision_model_path, "vision")?;
@@ -283,7 +282,7 @@ impl AiEngine {
             .map_err(|e| format!("Failed to load {} model from {:?}: {}", model_name, path, e))
     }
 
-    fn resource_model_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    pub(crate) fn resource_model_dir(app: &AppHandle) -> Result<PathBuf, String> {
         #[cfg(debug_assertions)]
         {
             let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -307,7 +306,10 @@ impl AiEngine {
         model: ImageSearchTextModel,
     ) -> Result<TextModelPaths, String> {
         let model_dir = match model {
-            ImageSearchTextModel::Default => Self::resource_model_dir(app)?,
+            ImageSearchTextModel::Default => return Ok(TextModelPaths {
+                model: crate::t_core_models::path(app, t_common::AI_TEXT_MODEL)?,
+                tokenizer: crate::t_core_models::path(app, t_common::AI_TOKENIZER)?,
+            }),
             ImageSearchTextModel::Multilingual => Self::multilingual_model_dir(app)?,
         };
 
@@ -563,7 +565,7 @@ impl AiEngine {
 
 pub struct AiState(pub Mutex<AiEngine>);
 
-async fn verify_downloaded_file(
+pub(crate) async fn verify_downloaded_file(
     path: &Path,
     expected_size: Option<u64>,
     expected_sha256: &str,
@@ -709,7 +711,7 @@ async fn send_model_request(
 }
 
 // Shared by the downloader and local HTTP regression tests.
-async fn open_model_download(
+pub(crate) async fn open_model_download(
     client: &reqwest::Client,
     url: &str,
     path: &Path,
