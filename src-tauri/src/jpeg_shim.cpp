@@ -24,6 +24,13 @@ static void lap_jpeg_error_exit(j_common_ptr cinfo) {
   longjmp(err->setjmp_buffer, 1);
 }
 
+static void lap_jpeg_output_message(j_common_ptr cinfo) {
+  // Suppress recoverable libjpeg-turbo warnings (e.g. non-standard SOS
+  // parameters or trailing bytes before EOI) from spamming stderr; fatal
+  // errors are captured in lap_jpeg_error_exit and returned via err_buf.
+  (void)cinfo;
+}
+
 static FILE *lap_fopen_utf8(const char *file_path, const char *mode) {
 #ifdef _WIN32
   int path_len = MultiByteToWideChar(CP_UTF8, 0, file_path, -1, nullptr, 0);
@@ -87,6 +94,7 @@ int lap_jpeg_encode_rgb8(const unsigned char *rgb_data, unsigned int width,
   LapJpegErrorManager jerr;
   cinfo.err = jpeg_std_error(&jerr.pub);
   jerr.pub.error_exit = lap_jpeg_error_exit;
+  jerr.pub.output_message = lap_jpeg_output_message;
   jerr.message[0] = '\0';
 
   if (setjmp(jerr.setjmp_buffer)) {
@@ -162,6 +170,7 @@ int lap_jpeg_decode_rgb8(const char *file_path, unsigned int target_width,
   LapJpegErrorManager jerr;
   cinfo.err = jpeg_std_error(&jerr.pub);
   jerr.pub.error_exit = lap_jpeg_error_exit;
+  jerr.pub.output_message = lap_jpeg_output_message;
   jerr.message[0] = '\0';
 
   if (setjmp(jerr.setjmp_buffer)) {
