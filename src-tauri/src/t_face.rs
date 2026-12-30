@@ -436,11 +436,14 @@ impl FaceEngine {
                     let inv_scale_x = original_width / new_w as f32;
                     let inv_scale_y = original_height / new_h as f32;
 
-                    // Scale directly (no padding offset)
-                    let original_x1 = x1 * inv_scale_x;
-                    let original_y1 = y1 * inv_scale_y;
-                    let original_x2 = x2 * inv_scale_x;
-                    let original_y2 = y2 * inv_scale_y;
+                    // Scale directly (no padding offset) and clamp inside the image bounds.
+                    let original_x1 = (x1 * inv_scale_x).clamp(0.0, original_width);
+                    let original_y1 = (y1 * inv_scale_y).clamp(0.0, original_height);
+                    let original_x2 = (x2 * inv_scale_x).clamp(0.0, original_width);
+                    let original_y2 = (y2 * inv_scale_y).clamp(0.0, original_height);
+                    if original_x2 <= original_x1 || original_y2 <= original_y1 {
+                        continue;
+                    }
 
                     // 5 landmarks (eyes, nose, mouth corners) as stride-scaled offsets from the anchor
                     let landmarks = kps_data.and_then(|kps| {
@@ -1652,6 +1655,12 @@ pub fn run_face_indexing(
         let cancelled_during_cluster = *cancel_token.lock().unwrap() || cluster_removed();
 
         // 5. Finished
+        if !cancelled_during_cluster {
+            let _ = app_handle.emit(
+                "persons-changed",
+                serde_json::json!({ "source": "face-index" }),
+            );
+        }
         let _ = app_handle.emit(
             "face_index_finished",
             serde_json::json!({

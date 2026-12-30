@@ -232,9 +232,19 @@ where
         return None;
     }
 
-    // 3. Link unconfirmed faces to confirmed persons. A face with direct edges to a
-    //    person's confirmed faces goes to the strongest such person; otherwise it
-    //    follows its cluster's strongest person link. Rejected pairs are skipped.
+    // 3. Link unconfirmed faces to confirmed persons. A face with solid direct edges to a
+    //    person's confirmed faces goes to the strongest such person; otherwise it follows
+    //    its cluster only when at least half of that cluster links to the same person
+    //    (preventing a single borderline edge from hijacking an entire cluster of someone else).
+    //    Rejected pairs are skipped.
+    let mut confirmed_count_by_person: HashMap<i64, usize> = HashMap::new();
+    for node in nodes {
+        if let Some(pid) = node.confirmed_person {
+            *confirmed_count_by_person.entry(pid).or_insert(0) += 1;
+        }
+    }
+    let strong_single_weight = (1.0 - threshold * 0.8).max(0.0).powi(2);
+
     let best_of = |weights: &HashMap<i64, f32>, rejected: &[i64]| -> Option<i64> {
         weights
             .iter()
@@ -242,29 +252,64 @@ where
             .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal).then(b.0.cmp(a.0)))
             .map(|(&pid, _)| pid)
     };
+    let mut cluster_size: HashMap<usize, usize> = HashMap::new();
     let mut direct: Vec<HashMap<i64, f32>> = vec![HashMap::new(); n];
-    let mut cluster_links: HashMap<usize, HashMap<i64, f32>> = HashMap::new();
+    let mut cluster_links: HashMap<usize, HashMap<i64, (f32, usize)>> = HashMap::new();
     for i in 0..n {
-        if nodes[i].confirmed_person.is_some() {
+        if nodes[i].confirmed_person.is_some() || is_deferred(&nodes[i]) {
             continue;
         }
+        *cluster_size.entry(labels[i]).or_insert(0) += 1;
+        let mut raw_direct: HashMap<i64, (f32, usize, f32)> = HashMap::new();
         for edge in &graph[i] {
             if let Some(pid) = nodes[edge.to].confirmed_person {
                 if nodes[i].rejected.contains(&pid) {
                     continue;
                 }
-                *direct[i].entry(pid).or_insert(0.0) += edge.weight;
-                *cluster_links.entry(labels[i]).or_default().entry(pid).or_insert(0.0) += edge.weight;
+                let entry = raw_direct.entry(pid).or_insert((0.0, 0, 0.0));
+                entry.0 += edge.weight;
+                entry.1 += 1;
+                if edge.weight > entry.2 {
+                    entry.2 = edge.weight;
+                }
             }
         }
+        for (pid, (weight_sum, edge_count, max_weight)) in raw_direct {
+            let confirmed_total = confirmed_count_by_person.get(&pid).copied().unwrap_or(0);
+            // When a person already has >= 3 confirmed faces, require either >= 2 matching
+            // confirmed faces or a strong match so one outlier seed cannot pull in strangers.
+            if confirmed_total >= 3 && edge_count < 2 && max_weight < strong_single_weight {
+                continue;
+            }
+            direct[i].insert(pid, weight_sum);
+            let cluster_entry = cluster_links
+                .entry(labels[i])
+                .or_default()
+                .entry(pid)
+                .or_insert((0.0, 0));
+            cluster_entry.0 += weight_sum;
+            cluster_entry.1 += 1;
+        }
     }
+    let qualified_cluster_links: HashMap<usize, HashMap<i64, f32>> = cluster_links
+        .into_iter()
+        .filter_map(|(label, links)| {
+            let size = cluster_size.get(&label).copied().unwrap_or(0);
+            let filtered: HashMap<i64, f32> = links
+                .into_iter()
+                .filter(|(_, (_, linked_members))| size > 0 && linked_members * 2 >= size)
+                .map(|(pid, (weight, _))| (pid, weight))
+                .collect();
+            (!filtered.is_empty()).then_some((label, filtered))
+        })
+        .collect();
     let tentative: Vec<Option<i64>> = (0..n)
         .map(|i| {
             if nodes[i].confirmed_person.is_some() {
                 return None;
             }
             best_of(&direct[i], &nodes[i].rejected).or_else(|| {
-                cluster_links
+                qualified_cluster_links
                     .get(&labels[i])
                     .and_then(|links| best_of(links, &nodes[i].rejected))
             })
@@ -467,6 +512,11 @@ fn attach_low_quality(
         .flat_map(|(k, ms)| ms.iter().map(move |&i| (nodes[i].file_id, k)))
         .collect();
 
+    let mut group_counts: HashMap<Group, usize> = HashMap::new();
+    for &(_, _, group) in &members {
+        *group_counts.entry(group).or_insert(0) += 1;
+    }
+
     let max_distance = threshold * t_common::LOW_QUALITY_MATCH_FACTOR;
     let mut candidates: Vec<(usize, Group, f32)> = Vec::new();
     for (i, node) in nodes.iter().enumerate() {
@@ -474,7 +524,8 @@ fn attach_low_quality(
             continue;
         }
         let Some(emb) = &node.embedding else { continue };
-        let mut best_per_group: HashMap<Group, f32> = HashMap::new();
+        // Track top-2 similarities per group so large groups aren't matched by a single outlier.
+        let mut top2_per_group: HashMap<Group, [f32; 2]> = HashMap::new();
         for &(j, other, group) in &members {
             if nodes[j].file_id == node.file_id {
                 continue;
@@ -485,12 +536,28 @@ fn attach_low_quality(
                 }
             }
             let sim = 1.0 - cosine_distance(emb, other);
-            let best = best_per_group.entry(group).or_insert(f32::MIN);
-            if sim > *best {
-                *best = sim;
+            let top = top2_per_group.entry(group).or_insert([f32::MIN, f32::MIN]);
+            if sim > top[0] {
+                top[1] = top[0];
+                top[0] = sim;
+            } else if sim > top[1] {
+                top[1] = sim;
             }
         }
-        let mut ranked: Vec<(Group, f32)> = best_per_group.into_iter().collect();
+        let mut ranked: Vec<(Group, f32)> = top2_per_group
+            .into_iter()
+            .filter_map(|(group, top)| {
+                let score = if group_counts.get(&group).copied().unwrap_or(0) >= 3 {
+                    if top[1] == f32::MIN {
+                        return None;
+                    }
+                    (top[0] + top[1]) * 0.5
+                } else {
+                    top[0]
+                };
+                Some((group, score))
+            })
+            .collect();
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         let Some(&(group, best)) = ranked.first() else { continue };
         let second = ranked.get(1).map_or(f32::MIN, |r| r.1);
@@ -910,5 +977,52 @@ mod tests {
         assert_eq!(ranked.iter().map(|r| r.0).collect::<Vec<_>>(), vec![2, 1]);
         assert!(ranked[0].1 > ranked[1].1);
         assert!(rank_suggestions(&[], &candidates, 0.5).is_empty());
+    }
+
+    #[test]
+    fn single_weak_edge_cannot_hijack_other_persons_cluster() {
+        // Person 7 has 4 confirmed faces near [1,0,0,0]. Another person's cluster has 5 tight
+        // faces near [0.3, 0.95, 0, 0], with only 1 face having a weak bridge edge to Person 7.
+        // The rest of that cluster must NOT be hijacked into Person 7.
+        let nodes = vec![
+            node(1, [1.0, 0.0, 0.0, 0.0], Some(7), vec![]),
+            node(2, [0.99, 0.05, 0.0, 0.0], Some(7), vec![]),
+            node(3, [0.98, -0.05, 0.0, 0.0], Some(7), vec![]),
+            node(4, [0.99, 0.0, 0.05, 0.0], Some(7), vec![]),
+            // Bridge face: within threshold (0.42) of both Person 7 and the other cluster
+            node(10, [0.70, 0.71, 0.0, 0.0], None, vec![]),
+            // Tight cluster of another person (far from Person 7, close to bridge face)
+            node(11, [0.30, 0.95, 0.0, 0.0], None, vec![]),
+            node(12, [0.28, 0.96, 0.0, 0.0], None, vec![]),
+            node(13, [0.32, 0.94, 0.0, 0.0], None, vec![]),
+            node(14, [0.29, 0.95, 0.02, 0.0], None, vec![]),
+        ];
+        let outcome = run(&nodes);
+        for other_idx in 5..9 {
+            assert!(
+                !outcome.matched.iter().any(|&(idx, pid)| idx == other_idx && pid == 7),
+                "unrelated cluster member {other_idx} must not be hijacked into Person 7"
+            );
+        }
+        assert!(
+            outcome.new_clusters.iter().any(|c| c.contains(&5) && c.contains(&6)),
+            "unrelated person should remain its own cluster"
+        );
+    }
+
+    #[test]
+    fn single_outlier_confirmed_seed_cannot_pull_borderline_stranger() {
+        // Person 7 has 3 real confirmed faces + 1 noisy outlier confirmed face.
+        // A stranger with a borderline distance (~0.38 < 0.42, > 0.8 * 0.42 = 0.336) to only
+        // the single outlier must NOT join Person 7.
+        let nodes = vec![
+            node(1, [1.0, 0.0, 0.0, 0.0], Some(7), vec![]),
+            node(2, [0.99, 0.0, 0.05, 0.0], Some(7), vec![]),
+            node(3, [0.99, 0.0, -0.05, 0.0], Some(7), vec![]),
+            node(4, [0.0, 1.0, 0.0, 0.0], Some(7), vec![]), // single outlier
+            node(5, [0.0, 0.62, 0.785, 0.0], None, vec![]), // dist ~0.38 from outlier only
+        ];
+        let outcome = run(&nodes);
+        assert!(outcome.matched.is_empty(), "borderline match to 1 outlier must be rejected");
     }
 }

@@ -4391,6 +4391,54 @@ function schedulePersonContentRefresh() {
   }, 120);
 }
 
+let quickViewPersonCheckSeq = 0;
+
+async function reconcileQuickViewAfterPersonChange(eventPayload: any) {
+  const context = personViewContext.value;
+  if (!context || !showQuickView.value) return;
+  const currentFile = fileList.value[selectedItemIndex.value];
+  const currentFileId = Number(currentFile?.id || 0);
+  const payloadFileId = Number(eventPayload?.fileId || 0);
+  const targetFileId = payloadFileId > 0 ? payloadFileId : currentFileId;
+  if (!targetFileId) return;
+
+  const seq = ++quickViewPersonCheckSeq;
+  const faces = await getFacesForFile(targetFileId);
+  if (seq !== quickViewPersonCheckSeq || !showQuickView.value) return;
+  if (personViewContext.value?.id !== context.id) return;
+  const stillHasPerson = Array.isArray(faces)
+    && faces.some((face: any) => Number(face?.person_id) === context.id);
+  if (stillHasPerson) return;
+
+  if (groupedModeActive.value) {
+    if (targetFileId === Number(fileList.value[selectedItemIndex.value]?.id || 0)) {
+      showQuickView.value = false;
+      refreshContentForPersonChange();
+    }
+    return;
+  }
+
+  const removeIndex = fileList.value.findIndex((file: any) => Number(file?.id) === targetFileId);
+  if (removeIndex < 0) return;
+  const removedItem = fileList.value[removeIndex];
+  fileList.value = fileList.value.filter((_: any, idx: number) => idx !== removeIndex);
+  totalFileCount.value = fileList.value.length;
+  totalFileSize.value = Math.max(0, totalFileSize.value - getMediaItemSize(removedItem));
+  if (fileList.value.length === 0) {
+    selectedItemIndex.value = -1;
+    showQuickView.value = false;
+  } else {
+    if (selectedItemIndex.value >= fileList.value.length) {
+      selectedItemIndex.value = fileList.value.length - 1;
+    } else if (removeIndex < selectedItemIndex.value) {
+      selectedItemIndex.value = Math.max(0, selectedItemIndex.value - 1);
+    }
+    if (isPendingFileItem(fileList.value[selectedItemIndex.value])) {
+      void fetchDataRange(selectedItemIndex.value, selectedItemIndex.value + 1);
+    }
+  }
+}
+
 watch(showQuickView, (isOpen, wasOpen) => {
   if (!isOpen && wasOpen && pendingPersonsContentRefresh && (tempViewMode.value === 'none' || tempViewMode.value === 'person')) {
     refreshContentForPersonChange();
@@ -6342,6 +6390,9 @@ onMounted( async() => {
     if (event?.payload?.source === 'content-remove') return;
     if (showQuickView.value || (tempViewMode.value !== 'none' && tempViewMode.value !== 'person')) {
       pendingPersonsContentRefresh = true;
+      if (showQuickView.value && inPersonView) {
+        void reconcileQuickViewAfterPersonChange(event?.payload);
+      }
       return;
     }
     schedulePersonContentRefresh();

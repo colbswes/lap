@@ -177,50 +177,72 @@
       </div>
     </div>
 
-    <!-- Floating face/pet tagging controls when Show Faces is active -->
+    <!-- Floating face/pet tagging controls & boxless manual tags -->
     <div
-      v-if="showAllFaces && !isSlideShow && !loadError && fileId && [1, 3].includes(Number(fileType))"
+      v-if="(showAllFaces || visibleBoxlessFaces.length > 0) && !isSlideShow && !loadError && fileId && [1, 3].includes(Number(fileType))"
       data-face-toolbar
-      class="absolute left-1/2 -translate-x-1/2 bottom-4 z-60 inline-flex h-9 items-center gap-1 rounded-box bg-base-100/75 backdrop-blur-md px-1.5 shadow border border-base-content/10 text-xs"
+      class="absolute left-1/2 -translate-x-1/2 bottom-4 z-60 flex flex-col items-center gap-1.5 max-w-[90%]"
       @mousedown.stop
       @mouseup.stop
       @click.stop
       @dblclick.stop
     >
-      <template v-if="isDrawingFace">
-        <span class="px-2 text-base-content/80 whitespace-nowrap">{{ $t('menu.person.draw_face_hint') }}</span>
+      <div
+        v-if="visibleBoxlessFaces.length > 0 && !isDrawingFace"
+        class="inline-flex flex-wrap items-center justify-center gap-1 rounded-box bg-base-100/75 backdrop-blur-md px-2 py-1 shadow border border-base-content/10 text-xs"
+      >
         <button
+          v-for="face in visibleBoxlessFaces"
+          :key="`boxless-${face.id}`"
           type="button"
-          class="inline-flex h-7 items-center gap-1 rounded-box px-2 text-base-content/70 hover:bg-base-content/10 hover:text-base-content transition-colors cursor-pointer"
-          @click="cancelDrawFace"
+          class="inline-flex h-6 items-center gap-1 rounded-box px-2 bg-base-content/10 hover:bg-base-content/20 text-base-content/85 transition-colors cursor-pointer whitespace-nowrap"
+          :class="face.person_id === libConfig.person.id && config.main.sidebarIndex === SIDEBAR.PERSON ? 'ring-1 ring-secondary/60' : ''"
+          :title="t('menu.person.assign_dialog_title')"
+          @click="openAssignBoxlessFace(face)"
         >
-          <IconClose class="size-3.5" />
-          <span>{{ $t('msgbox.cancel') }}</span>
+          <IconPerson class="size-3.5 shrink-0 opacity-70" />
+          <span>{{ face.person_name || t(face.kind === 'pet' ? 'menu.person.unnamed_pet' : 'menu.person.unnamed') }}</span>
         </button>
-      </template>
-      <template v-else>
-        <button
-          type="button"
-          class="inline-flex h-7 items-center gap-1.5 rounded-box px-2.5 text-base-content/80 hover:bg-base-content/10 hover:text-base-content transition-colors cursor-pointer whitespace-nowrap"
-          :disabled="isScanningFaces"
-          @click="startDrawFace"
-        >
-          <IconAdd class="size-3.5" />
-          <span>{{ $t('menu.person.add_person_or_pet') }}</span>
-        </button>
-        <span class="h-4 w-px bg-base-content/15"></span>
-        <button
-          type="button"
-          class="inline-flex h-7 items-center gap-1.5 rounded-box px-2.5 text-base-content/80 hover:bg-base-content/10 hover:text-base-content transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
-          :disabled="isScanningFaces"
-          :title="$t('menu.person.scan_photo_tooltip')"
-          @click="handleScanCurrentPhoto"
-        >
-          <span v-if="isScanningFaces" class="loading loading-spinner loading-xs"></span>
-          <IconRefresh v-else class="size-3.5" />
-          <span>{{ isScanningFaces ? $t('menu.person.scan_photo_scanning') : $t('menu.person.scan_photo') }}</span>
-        </button>
-      </template>
+      </div>
+      <div
+        v-if="showAllFaces"
+        class="inline-flex h-9 items-center gap-1 rounded-box bg-base-100/75 backdrop-blur-md px-1.5 shadow border border-base-content/10 text-xs"
+      >
+        <template v-if="isDrawingFace">
+          <span class="px-2 text-base-content/80 whitespace-nowrap">{{ $t('menu.person.draw_face_hint') }}</span>
+          <button
+            type="button"
+            class="inline-flex h-7 items-center gap-1 rounded-box px-2 text-base-content/70 hover:bg-base-content/10 hover:text-base-content transition-colors cursor-pointer"
+            @click="cancelDrawFace"
+          >
+            <IconClose class="size-3.5" />
+            <span>{{ $t('msgbox.cancel') }}</span>
+          </button>
+        </template>
+        <template v-else>
+          <button
+            type="button"
+            class="inline-flex h-7 items-center gap-1.5 rounded-box px-2.5 text-base-content/80 hover:bg-base-content/10 hover:text-base-content transition-colors cursor-pointer whitespace-nowrap"
+            :disabled="isScanningFaces"
+            @click="startDrawFace"
+          >
+            <IconAdd class="size-3.5" />
+            <span>{{ $t('menu.person.add_person_or_pet') }}</span>
+          </button>
+          <span class="h-4 w-px bg-base-content/15"></span>
+          <button
+            type="button"
+            class="inline-flex h-7 items-center gap-1.5 rounded-box px-2.5 text-base-content/80 hover:bg-base-content/10 hover:text-base-content transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+            :disabled="isScanningFaces"
+            :title="$t('menu.person.scan_photo_tooltip')"
+            @click="handleScanCurrentPhoto"
+          >
+            <span v-if="isScanningFaces" class="loading loading-spinner loading-xs"></span>
+            <IconRefresh v-else class="size-3.5" />
+            <span>{{ isScanningFaces ? $t('menu.person.scan_photo_scanning') : $t('menu.person.scan_photo') }}</span>
+          </button>
+        </template>
+      </div>
     </div>
 
     <AssignFaceDialog
@@ -275,7 +297,7 @@ import {
   isWin,
   setThumbnailDataUrlInflight,
 } from '@/common/utils';
-import { getFacesForFile, getFaceThumbnail, getFileThumbById, scanFileFaces } from '@/common/api';
+import { getFacesForFile, getFaceThumbnail, getPersonThumbnail, getFileThumbById, scanFileFaces } from '@/common/api';
 import { PERSONS_CHANGED_EVENT } from '@/common/personContext';
 import AssignFaceDialog, { type AssignFaceTarget } from '@/components/AssignFaceDialog.vue';
 import { BBox, RawFace, Face } from '@/common/types';
@@ -287,7 +309,7 @@ import { createDragPreview, isWindowDragEdge, startNativeFileDrag } from '@/comm
 
 import { checkFileAccessibility, isCloudOnlyFile } from '@/common/api';
 import { setFileAccessibility } from '@/common/availability';
-import { IconCloud, IconError, IconBrightness, IconEmbedded, IconRender, IconAdd, IconRefresh, IconClose } from '@/common/icons';
+import { IconCloud, IconError, IconBrightness, IconEmbedded, IconRender, IconAdd, IconRefresh, IconClose, IconPerson } from '@/common/icons';
 import ImageNavigator from '@/components/ImageNavigator.vue';
 
 const { t } = useI18n();
@@ -1228,26 +1250,54 @@ const updatePosition = () => {
 // Declared before the immediate watcher below, which resets them on load.
 const hoveredFaceId = ref<number | null>(null);
 const assignFace = ref<AssignFaceTarget | null>(null);
+const boxlessFaces = ref<RawFace[]>([]);
+const visibleBoxlessFaces = computed(() => {
+  if (!showFaceOverlay.value || boxlessFaces.value.length === 0) return [];
+  if (showAllFaces.value) return boxlessFaces.value;
+  const activePersonId = Number(libConfig.person.id || 0);
+  return activePersonId > 0
+    ? boxlessFaces.value.filter(f => Number(f.person_id) === activePersonId)
+    : [];
+});
 
 // Fetch faces for the current file (bbox JSON parsed).
 let facesRequestSeq = 0;
 async function loadFaces(fileId: number | undefined, enabled: boolean) {
   const seq = ++facesRequestSeq;
   faces.value = [];
+  boxlessFaces.value = [];
   hoveredFaceId.value = null;
   if (!enabled || !fileId) return;
   const result = await getFacesForFile(fileId);
   if (seq !== facesRequestSeq || !result?.length) return;
-  faces.value = result.map((face: RawFace) => {
+  const boxed: Face[] = [];
+  const boxless: RawFace[] = [];
+  const refW = Number(props.imageWidth || 0);
+  const refH = Number(props.imageHeight || 0);
+  for (const face of result as RawFace[]) {
+    let bbox: BBox | null = null;
     try {
-      const bbox = JSON.parse(face.bbox);
-      if (!bbox || !(Number(bbox.width) > 0) || !(Number(bbox.height) > 0)) return null;
-      return { ...face, bbox };
+      const parsed = face.bbox ? JSON.parse(face.bbox) : null;
+      if (parsed && Number(parsed.width) > 0 && Number(parsed.height) > 0) {
+        const x = Number(parsed.x);
+        const y = Number(parsed.y);
+        const width = Number(parsed.width);
+        const height = Number(parsed.height);
+        const inBounds = !(refW > 0 && refH > 0)
+          || (x + width > 0 && y + height > 0 && x < refW && y < refH);
+        if (inBounds) bbox = parsed;
+      }
     } catch (e) {
       console.error("Error parsing face bbox", e);
-      return null;
     }
-  }).filter((f: Face | null) => f);
+    if (bbox) {
+      boxed.push({ ...face, bbox });
+    } else if (face.person_id) {
+      boxless.push(face);
+    }
+  }
+  faces.value = boxed;
+  boxlessFaces.value = boxless;
 }
 
 // --- Manual face/pet box drawing & single-photo scan ---
@@ -1274,6 +1324,7 @@ watch(() => [props.fileId, config.settings.face.enabled] as const, ([newFileId, 
   pendingManualBox.value = null;
   facesRequestSeq++;
   faces.value = [];
+  boxlessFaces.value = [];
   hoveredFaceId.value = null;
   if (!newFileId || !faceEnabled) return;
   const timer = setTimeout(() => void loadFaces(newFileId, faceEnabled), 150);
@@ -1595,6 +1646,29 @@ function onFaceMouseUp(event: MouseEvent) {
 function cancelPendingFaceClick() {
   if (pendingFaceClick) clearTimeout(pendingFaceClick);
   pendingFaceClick = null;
+}
+
+function openAssignBoxlessFace(face: RawFace) {
+  const seq = ++assignFaceThumbRequestSeq;
+  const personId = Number(face.person_id || 0) || null;
+  assignFace.value = {
+    id: face.id,
+    file_id: props.fileId,
+    person_id: personId,
+    person_name: face.person_name || null,
+    person_face_count: (face as any).person_face_count != null ? Number((face as any).person_face_count) : null,
+    thumbnail: '',
+    kind: face.kind || 'face',
+    manual: true,
+  };
+  if (personId) {
+    void getPersonThumbnail(personId).then((thumbnail) => {
+      if (seq !== assignFaceThumbRequestSeq || !thumbnail) return;
+      if (assignFace.value && assignFace.value.id === face.id && !assignFace.value.thumbnail) {
+        assignFace.value = { ...assignFace.value, thumbnail };
+      }
+    });
+  }
 }
 
 function openAssignFace(faceId: number) {

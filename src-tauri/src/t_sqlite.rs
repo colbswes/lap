@@ -3107,8 +3107,9 @@ impl AFile {
                 .collect::<Vec<_>>()
                 .join(",");
             if !list.is_empty() {
+                let clear_face = Face::clearly_tagged_sql("hf", file_alias);
                 parts.push(format!(
-                    "NOT EXISTS (SELECT 1 FROM faces hf WHERE hf.file_id = {file_alias}.id AND hf.person_id IN ({list}))"
+                    "NOT EXISTS (SELECT 1 FROM faces hf WHERE hf.file_id = {file_alias}.id AND hf.person_id IN ({list}) AND {clear_face})"
                 ));
             }
         }
@@ -6587,6 +6588,7 @@ impl AFile {
         if params.person_id > 0 {
             joins.push("INNER JOIN faces f ON a.id = f.file_id");
             conditions.push("f.person_id = ?".to_string());
+            conditions.push(Face::clearly_tagged_sql("f", "a"));
             sql_params.push(Box::new(params.person_id));
         }
 
@@ -7566,20 +7568,29 @@ impl AFile {
                 }
             }
             "person" => {
+                let clear_face = Face::clearly_tagged_sql("f2", "a");
                 if operator == "empty" {
-                    return Ok("NOT EXISTS (SELECT 1 FROM faces f2 WHERE f2.file_id = a.id AND f2.person_id IS NOT NULL)".to_string());
+                    return Ok(format!(
+                        "NOT EXISTS (SELECT 1 FROM faces f2 WHERE f2.file_id = a.id AND f2.person_id IS NOT NULL AND {clear_face})"
+                    ));
                 }
                 if operator == "not_empty" {
-                    return Ok("EXISTS (SELECT 1 FROM faces f2 WHERE f2.file_id = a.id AND f2.person_id IS NOT NULL)".to_string());
+                    return Ok(format!(
+                        "EXISTS (SELECT 1 FROM faces f2 WHERE f2.file_id = a.id AND f2.person_id IS NOT NULL AND {clear_face})"
+                    ));
                 }
                 let id =
                     Self::smart_rule_i64(value).ok_or_else(|| "Person id required".to_string())?;
                 if matches!(operator, "has" | "is" | "eq") {
                     sql_params.push(Box::new(id));
-                    Ok("EXISTS (SELECT 1 FROM faces f2 WHERE f2.file_id = a.id AND f2.person_id = ?)".to_string())
+                    Ok(format!(
+                        "EXISTS (SELECT 1 FROM faces f2 WHERE f2.file_id = a.id AND f2.person_id = ? AND {clear_face})"
+                    ))
                 } else if matches!(operator, "not_has" | "is_not" | "neq") {
                     sql_params.push(Box::new(id));
-                    Ok("NOT EXISTS (SELECT 1 FROM faces f2 WHERE f2.file_id = a.id AND f2.person_id = ?)".to_string())
+                    Ok(format!(
+                        "NOT EXISTS (SELECT 1 FROM faces f2 WHERE f2.file_id = a.id AND f2.person_id = ? AND {clear_face})"
+                    ))
                 } else {
                     Err(format!("Unsupported person operator: {}", operator))
                 }
@@ -10402,6 +10413,7 @@ impl Person {
         let conn = open_conn()?;
 
         let visible_file_conditions = Self::visible_file_conditions(&conn);
+        let clear_face = Face::clearly_tagged_sql("f", "a");
         let order_clause = match sort {
             1 => "p.name DESC",
             2 => "count ASC, p.name ASC",
@@ -10414,7 +10426,7 @@ impl Person {
              JOIN faces f ON f.person_id = p.id
              JOIN afiles a ON a.id = f.file_id
              JOIN afolders b ON b.id = a.folder_id
-             WHERE p.kind = 'person'{visible_file_conditions}
+             WHERE p.kind = 'person' AND {clear_face}{visible_file_conditions}
              GROUP BY p.id
              ORDER BY {order_clause}"
         );
@@ -10500,9 +10512,10 @@ impl Person {
                 .replace('_', "\\_")
         );
         let visible_file_conditions = Self::visible_file_conditions(conn);
+        let clear_face = Face::clearly_tagged_sql("f", "a");
         let kind = PersonKind::parse(request.kind.as_deref()).as_str();
         let visible_person_condition = format!(
-            "p.kind = '{kind}' AND EXISTS (SELECT 1 FROM faces f JOIN afiles a ON a.id = f.file_id JOIN afolders b ON b.id = a.folder_id WHERE f.person_id = p.id{})",
+            "p.kind = '{kind}' AND EXISTS (SELECT 1 FROM faces f JOIN afiles a ON a.id = f.file_id JOIN afolders b ON b.id = a.folder_id WHERE f.person_id = p.id AND {clear_face}{})",
             visible_file_conditions,
         );
         let active_hidden_persons = AFile::active_hidden_filters().person_ids;
@@ -10583,7 +10596,7 @@ impl Person {
              JOIN faces f ON f.person_id = p.id
              JOIN afiles a ON a.id = f.file_id
              JOIN afolders b ON b.id = a.folder_id
-             WHERE p.kind = '{kind}' AND (?1 = '' OR COALESCE(p.name, '') LIKE ?2 ESCAPE '\\' COLLATE NOCASE){}
+             WHERE p.kind = '{kind}' AND {clear_face} AND (?1 = '' OR COALESCE(p.name, '') LIKE ?2 ESCAPE '\\' COLLATE NOCASE){}
              GROUP BY p.id
              ORDER BY {order_clause}
              LIMIT ?3 OFFSET ?4",
@@ -11147,13 +11160,14 @@ impl Person {
         }
 
         let visible_file_conditions = Self::visible_file_conditions(conn);
+        let clear_face = Face::clearly_tagged_sql("f", "a");
         let query = format!(
             "SELECT p.id, p.name,
                     (SELECT COUNT(DISTINCT a.id)
                      FROM faces f
                      JOIN afiles a ON a.id = f.file_id
                      JOIN afolders b ON b.id = a.folder_id
-                     WHERE f.person_id = p.id{visible_file_conditions}) AS visible_count,
+                     WHERE f.person_id = p.id AND {clear_face}{visible_file_conditions}) AS visible_count,
                     p.thumbnail,
                     (SELECT COUNT(DISTINCT f2.file_id) FROM faces f2 WHERE f2.person_id = p.id) AS total_count
              FROM persons p
@@ -11369,6 +11383,7 @@ impl Person {
 
         // 7. Compute updated visible file count for the merged target person
         let visible_file_conditions = Self::visible_file_conditions(&tx);
+        let clear_face = Face::clearly_tagged_sql("f", "a");
         let visible_count: i64 = tx
             .query_row(
                 &format!(
@@ -11376,7 +11391,7 @@ impl Person {
                      FROM faces f
                      JOIN afiles a ON a.id = f.file_id
                      JOIN afolders b ON b.id = a.folder_id
-                     WHERE f.person_id = ?1{visible_file_conditions}"
+                     WHERE f.person_id = ?1 AND {clear_face}{visible_file_conditions}"
                 ),
                 params![target_id],
                 |row| row.get(0),
@@ -11905,18 +11920,56 @@ impl Face {
         Ok(())
     }
 
+    /// SQL predicate ensuring a `faces` row represents a clear, renderable tag on `file_alias`:
+    /// - excludes unconfirmed `low_quality` guesses (those stay in Review suggestions until confirmed)
+    /// - on images (`file_type != 2`), excludes stray `video_ts` rows and requires either a valid
+    ///   positive-size `bbox` intersecting the image bounds or an explicitly confirmed boxless tag.
+    pub(crate) fn clearly_tagged_sql(face_alias: &str, file_alias: &str) -> String {
+        format!(
+            "((IFNULL({face_alias}.confirmed, 0) = 1 OR IFNULL({face_alias}.low_quality, 0) = 0)
+              AND ({file_alias}.file_type = 2
+                OR ({face_alias}.video_ts IS NULL
+                  AND ((json_valid({face_alias}.bbox) = 1
+                        AND CAST(json_extract({face_alias}.bbox, '$.width') AS REAL) > 0
+                        AND CAST(json_extract({face_alias}.bbox, '$.height') AS REAL) > 0
+                        AND (IFNULL({file_alias}.width, 0) <= 0 OR IFNULL({file_alias}.height, 0) <= 0
+                          OR (CAST(json_extract({face_alias}.bbox, '$.x') AS REAL) + CAST(json_extract({face_alias}.bbox, '$.width') AS REAL) > 0
+                              AND CAST(json_extract({face_alias}.bbox, '$.y') AS REAL) + CAST(json_extract({face_alias}.bbox, '$.height') AS REAL) > 0
+                              AND CAST(json_extract({face_alias}.bbox, '$.x') AS REAL) < {file_alias}.width
+                              AND CAST(json_extract({face_alias}.bbox, '$.y') AS REAL) < {file_alias}.height)))
+                    OR (IFNULL({face_alias}.confirmed, 0) = 1
+                        AND ({face_alias}.bbox IS NULL OR TRIM({face_alias}.bbox) = '' OR TRIM({face_alias}.bbox) = '{{}}'))))))"
+        )
+    }
+
     /// Get faces for a specific file
     pub fn get_for_file(file_id: i64) -> Result<Vec<Self>, String> {
         let conn = open_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT f.id, f.file_id, f.bbox, NULL, f.person_id, f.created_at, p.name, f.confirmed, f.kind, f.species,
-                        CASE WHEN f.person_id IS NOT NULL THEN (SELECT COUNT(*) FROM faces f2 WHERE f2.person_id = f.person_id) ELSE NULL END
-                 FROM faces f
-                 LEFT JOIN persons p ON f.person_id = p.id
-                 WHERE f.file_id = ?1",
-            )
-            .map_err(|e| e.to_string())?;
+        Self::get_for_file_with_conn(&conn, file_id)
+    }
+
+    pub(crate) fn get_for_file_with_conn(conn: &Connection, file_id: i64) -> Result<Vec<Self>, String> {
+        let clear = Self::clearly_tagged_sql("f", "a");
+        let sql = format!(
+            "SELECT f.id, f.file_id, f.bbox, NULL,
+                    CASE WHEN f.person_id IS NOT NULL AND {clear} THEN f.person_id ELSE NULL END,
+                    IFNULL(f.created_at, 0),
+                    CASE WHEN f.person_id IS NOT NULL AND {clear} THEN p.name ELSE NULL END,
+                    CASE WHEN f.person_id IS NOT NULL AND {clear} THEN f.confirmed ELSE 0 END,
+                    f.kind, f.species,
+                    CASE WHEN f.person_id IS NOT NULL AND {clear} THEN (SELECT COUNT(*) FROM faces f2 WHERE f2.person_id = f.person_id) ELSE NULL END
+             FROM faces f
+             JOIN afiles a ON a.id = f.file_id
+             LEFT JOIN persons p ON f.person_id = p.id
+             WHERE f.file_id = ?1
+               AND (a.file_type = 2 OR f.video_ts IS NULL)
+               AND ((json_valid(f.bbox) = 1
+                     AND CAST(json_extract(f.bbox, '$.width') AS REAL) > 0
+                     AND CAST(json_extract(f.bbox, '$.height') AS REAL) > 0)
+                 OR (a.file_type = 2 AND f.person_id IS NOT NULL)
+                 OR (IFNULL(f.confirmed, 0) = 1 AND f.person_id IS NOT NULL))"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
 
         let faces = stmt
             .query_map([file_id], |row| {
@@ -12416,12 +12469,27 @@ impl Face {
             .filter_map(|row| row.ok())
             .filter_map(|(id, file_id, bytes, old)| {
                 let emb = parse_unit_embedding(bytes.as_deref()?)?;
-                let best = seeds
-                    .iter()
-                    .filter(|s| s.len() == emb.len())
-                    .map(|s| s.iter().zip(&emb).map(|(a, b)| a * b).sum::<f32>())
-                    .fold(f32::MIN, f32::max);
-                (best >= t_common::EXPAND_MIN_SIMILARITY).then_some((id, file_id, old, best))
+                // Score by mean of top-3 matching seeds (or all seeds when fewer than 3)
+                // so a single noisy seed among hundreds cannot pull in unrelated faces.
+                let mut top = [f32::MIN; 3];
+                let mut matched_dims = 0usize;
+                for s in &seeds {
+                    if s.len() != emb.len() {
+                        continue;
+                    }
+                    matched_dims += 1;
+                    let sim: f32 = s.iter().zip(&emb).map(|(a, b)| a * b).sum();
+                    if sim > top[2] {
+                        top[2] = sim;
+                        top.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+                    }
+                }
+                let used = matched_dims.min(3);
+                if used == 0 {
+                    return None;
+                }
+                let score = top[..used].iter().sum::<f32>() / used as f32;
+                (score >= t_common::EXPAND_MIN_SIMILARITY).then_some((id, file_id, old, score))
             })
             .collect();
         candidates.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
@@ -14979,8 +15047,16 @@ mod hidden_album_tests {
              INSERT INTO acollections_files VALUES (50, 2, 1700100000);
              CREATE TABLE persons(id INTEGER PRIMARY KEY, name TEXT, thumbnail BLOB, kind TEXT NOT NULL DEFAULT 'person');
              INSERT INTO persons VALUES (1, 'Colby', NULL, 'person'), (2, 'Grandpa', NULL, 'person'), (3, 'Luna', NULL, 'pet');
-             CREATE TABLE faces(id INTEGER PRIMARY KEY, file_id INTEGER, person_id INTEGER);
-             INSERT INTO faces VALUES (1, 1, 1), (2, 3, 1), (3, 3, 2), (4, 2, 3);",
+             CREATE TABLE faces(
+                id INTEGER PRIMARY KEY,
+                file_id INTEGER,
+                person_id INTEGER,
+                bbox TEXT NOT NULL DEFAULT '{\"x\":10,\"y\":10,\"width\":100,\"height\":100}',
+                confirmed INTEGER NOT NULL DEFAULT 0,
+                low_quality INTEGER NOT NULL DEFAULT 0,
+                video_ts INTEGER
+             );
+             INSERT INTO faces(id, file_id, person_id) VALUES (1, 1, 1), (2, 3, 1), (3, 3, 2), (4, 2, 3);",
         )
         .unwrap();
         conn
@@ -15912,5 +15988,128 @@ mod hidden_album_tests {
             )
             .unwrap();
         assert_eq!(best_face, existing_id);
+    }
+
+    #[test]
+    fn person_filter_and_counts_only_include_clearly_tagged_faces() {
+        let conn = setup_person_merge_db();
+        let _guard = with_test_hidden_filters(t_config::HiddenFilters::default());
+        conn.execute_batch(
+            "INSERT INTO afiles VALUES
+                (5, 10, 'p5.jpg', 100, 1, 1700000400, 0, NULL, 1000, 1000, 1),
+                (6, 10, 'p6.jpg', 100, 1, 1700000500, 0, NULL, 1000, 1000, 1),
+                (7, 10, 'p7.jpg', 100, 1, 1700000600, 0, NULL, 1000, 1000, 1),
+                (8, 10, 'p8.jpg', 100, 1, 1700000700, 0, NULL, 1000, 1000, 1),
+                (9, 10, 'v9.mov', 100, 2, 1700000800, 0, NULL, 1920, 1080, 1);
+             INSERT INTO persons(id, name, created_at, kind) VALUES (1, 'Colby', 100, 'person');
+             INSERT INTO faces(id, file_id, bbox, person_id, confirmed, low_quality, video_ts, created_at) VALUES
+                (101, 1, '{\"x\":100,\"y\":100,\"width\":120,\"height\":120}', 1, 1, 0, NULL, 100), -- confirmed boxed -> KEEP
+                (102, 2, '{\"x\":100,\"y\":100,\"width\":120,\"height\":120}', 1, 0, 0, NULL, 100), -- unconfirmed HQ boxed -> KEEP
+                (103, 3, '{\"x\":100,\"y\":100,\"width\":120,\"height\":120}', 1, 0, 1, NULL, 100), -- unconfirmed low_quality -> DROP
+                (104, 4, '{\"x\":100,\"y\":100,\"width\":120,\"height\":120}', 1, 1, 1, NULL, 100), -- confirmed low_quality -> KEEP
+                (105, 5, '{}',                                                 1, 0, 0, NULL, 100), -- unconfirmed boxless -> DROP
+                (106, 6, '{}',                                                 1, 1, 0, NULL, 100), -- confirmed manual boxless -> KEEP
+                (107, 7, '{\"x\":5000,\"y\":5000,\"width\":120,\"height\":120}', 1, 1, 0, NULL, 100), -- out-of-bounds bbox -> DROP
+                (108, 8, '{\"x\":100,\"y\":100,\"width\":120,\"height\":120}', 1, 0, 0, 5,    100), -- stray video_ts on image -> DROP
+                (109, 9, '{\"x\":100,\"y\":100,\"width\":120,\"height\":120}', 1, 0, 0, 10,   100);", // real video detection -> KEEP
+        )
+        .unwrap();
+
+        let params: QueryParams = serde_json::from_value(serde_json::json!({
+            "searchFileName":"","searchFileType":0,"sortType":0,"sortOrder":0,
+            "searchAllSubfolders":"","searchFolder":"","startDate":0,"endDate":0,
+            "calendarSort":0,"make":"","model":"","lensMake":"","lensModel":"",
+            "locationAdmin1":"","locationName":"","isFavorite":false,"rating":-1,"tagId":0,"personId":1
+        }))
+        .unwrap();
+        let (joins, where_clause, values) = AFile::build_search_query_parts_on(Some(&conn), &params, None);
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT a.id FROM afiles a JOIN afolders b ON b.id = a.folder_id{joins}{where_clause} GROUP BY a.id ORDER BY a.id"
+            ))
+            .unwrap();
+        let matched_ids: Vec<i64> = stmt
+            .query_map(rusqlite::params_from_iter(values.iter()), |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(matched_ids, vec![1, 2, 4, 6, 9]);
+
+        // Sidebar page count matches the filtered query count exactly.
+        let page = Person::get_page_on(
+            &conn,
+            &PersonPageRequest {
+                kind: Some("person".to_string()),
+                sort: 0,
+                offset: 0,
+                limit: 50,
+                search: String::new(),
+                refresh_summary: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(page.persons.len(), 1);
+        assert_eq!(page.persons[0].count, Some(5));
+
+        // get_for_file_with_conn stays consistent: clears person_id on excluded boxes,
+        // drops unconfirmed boxless rows, and keeps confirmed manual boxless tags.
+        let f3 = Face::get_for_file_with_conn(&conn, 3).unwrap();
+        assert_eq!(f3.len(), 1);
+        assert_eq!(f3[0].person_id, None);
+        assert!(Face::get_for_file_with_conn(&conn, 5).unwrap().is_empty());
+        let f6 = Face::get_for_file_with_conn(&conn, 6).unwrap();
+        assert_eq!(f6.len(), 1);
+        assert_eq!(f6[0].person_id, Some(1));
+        let f7 = Face::get_for_file_with_conn(&conn, 7).unwrap();
+        assert_eq!(f7.len(), 1);
+        assert_eq!(f7[0].person_id, None);
+        assert!(Face::get_for_file_with_conn(&conn, 8).unwrap().is_empty());
+    }
+
+    #[test]
+    fn expand_from_seeds_ignores_single_outlier_seed() {
+        let conn = setup_person_merge_db();
+        conn.execute_batch(
+            "INSERT INTO persons(id, name) VALUES (1, 'Colby');
+             INSERT INTO afiles VALUES
+                (5, 10, 'p5.jpg', 100, 1, 1700000400, 0, NULL, 1000, 1000, 1),
+                (6, 10, 'p6.jpg', 100, 1, 1700000500, 0, NULL, 1000, 1000, 1);",
+        )
+        .unwrap();
+        // 3 normal seeds near [1,0,0] + 1 outlier seed at [0,1,0]
+        for (id, file, v) in [
+            (10, 1, [1.0, 0.0, 0.0]),
+            (11, 2, [0.99, 0.05, 0.0]),
+            (12, 3, [0.99, -0.05, 0.0]),
+            (13, 4, [0.0, 1.0, 0.0]),
+        ] {
+            conn.execute(
+                "INSERT INTO faces(id, file_id, bbox, embedding, person_id, confirmed, low_quality) VALUES (?1, ?2, '{\"x\":10,\"y\":10,\"width\":50,\"height\":50}', ?3, 1, 1, 0)",
+                params![id, file, emb(v)],
+            )
+            .unwrap();
+        }
+        // Candidate 20 matches the 3 real seeds; candidate 21 matches only the 1 outlier.
+        conn.execute(
+            "INSERT INTO faces(id, file_id, bbox, embedding, person_id, confirmed, low_quality) VALUES (20, 5, '{\"x\":10,\"y\":10,\"width\":50,\"height\":50}', ?1, NULL, 0, 0)",
+            params![emb([0.96, 0.02, 0.0])],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO faces(id, file_id, bbox, embedding, person_id, confirmed, low_quality) VALUES (21, 6, '{\"x\":10,\"y\":10,\"width\":50,\"height\":50}', ?1, NULL, 0, 0)",
+            params![emb([0.0, 1.0, 0.0])],
+        )
+        .unwrap();
+
+        let added = Face::expand_from_seeds(&conn, 1, &[10, 11, 12, 13]).unwrap();
+        assert_eq!(added, 1);
+        let assigned: Vec<i64> = conn
+            .prepare("SELECT id FROM faces WHERE person_id = 1 AND confirmed = 0 ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(assigned, vec![20]);
     }
 }
